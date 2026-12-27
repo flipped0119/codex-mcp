@@ -50,9 +50,11 @@ function startMcpClient(extraEnv = {}) {
     }
   });
   let nextId = 1;
-  const rpc = (method, params) => {
+  const notify = (method, params) =>
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
+  const rpcWithId = (method, params) => {
     const id = nextId++;
-    return new Promise((resolve, reject) => {
+    const response = new Promise((resolve, reject) => {
       const timer = setTimeout(
         () => reject(new Error(`RPC timeout for ${method}\nstderr: ${stderr}`)),
         20_000,
@@ -65,8 +67,10 @@ function startMcpClient(extraEnv = {}) {
         `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`,
       );
     });
+    return { id, response };
   };
-  return { child, rpc, notifications };
+  const rpc = (method, params) => rpcWithId(method, params).response;
+  return { child, rpc, rpcWithId, notify, notifications };
 }
 
 // ─── Test 1: Pooled Async Zstd Relay ─────────────────────────────────
@@ -223,7 +227,7 @@ rl.on('line', (line) => {
     const text = m.params.input?.[0]?.text || '';
     const cwd = m.params.cwd || threadCwds.get(tid) || '/tmp';
     send({ id: m.id, result: { turn: { id: turnId, status: 'inProgress', items: [] } } });
-    const delay = text.includes('SLOW') ? 260 : 20;
+    const delay = text === 'SLOW_POLL' ? 1500 : text.includes('SLOW') ? 260 : 20;
     const t = setTimeout(() => {
       activeTimers.delete(tid);
       send({ method: 'item/completed', params: { threadId: tid, turnId, completedAtMs: Date.now(), item: { type: 'fileChange', id: 'fc1', status: 'completed', changes: [{ path: 'src/app.ts', kind: 'update' }] } } });
@@ -233,7 +237,16 @@ rl.on('line', (line) => {
     }, delay);
     activeTimers.set(tid, { timer: t, turnId });
   } else if (m.method === 'turn/steer') {
-    send({ id: m.id, result: { turnId: m.params.expectedTurnId } });
+    const { threadId, expectedTurnId: turnId } = m.params;
+    if (activeTimers.get(threadId)?.turnId !== turnId) {
+      send({ id: m.id, error: { code: -32000, message: 'turn is no longer active' } });
+      return;
+    }
+    for (let i = 1; i <= 7; i++) {
+      const command = 'step ' + i + ' ' + process.env.CUSTOM_GATEWAY_KEY;
+      send({ method: 'item/started', params: { threadId, turnId, item: { type: 'commandExecution', command } } });
+    }
+    send({ id: m.id, result: { turnId } });
   } else if (m.method === 'turn/interrupt') {
     const entry = activeTimers.get(m.params.threadId);
     if (entry) {
@@ -272,7 +285,7 @@ rl.on('line', (line) => {
     CUSTOM_GATEWAY_KEY: '',
   };
 
-  const { child, rpc } = startMcpClient(sharedEnv);
+  const { child, rpc, rpcWithId, notify } = startMcpClient(sharedEnv);
   try {
     const init = await rpc('initialize', {
       protocolVersion: '2026-07-28',
@@ -374,6 +387,74 @@ rl.on('line', (line) => {
       arguments: { force_refresh: true },
     });
     assert.equal(modelsFetchCount, 2);
+
+    // Cancel a single wait, then steer the same background turn.
+    const payload = async (response) => JSON.parse((await response).result.content[0].text);
+    const start = await payload(rpc('tools/call', {
+      name: 'codex_exec',
+      arguments: {
+        prompt: 'SLOW_POLL', cwd: repoA, background: true,
+        model: 'gpt-6.2-sol', reasoning_effort: 'medium',
+      },
+    }));
+    assert.equal(start.status, 'inProgress');
+    const control = (action, options = {}) => ({
+      name: 'codex_control',
+      arguments: { action, session_id: start.session_id, ...options },
+    });
+    const wait = rpcWithId('tools/call', control('poll', { wait_sec: 30 }));
+    const cancelledAt = performance.now();
+    notify('notifications/cancelled', { requestId: wait.id });
+    const cancelled = await payload(wait.response);
+    assert.ok(performance.now() - cancelledAt < 1000, 'poll should exit promptly');
+    assert.equal(cancelled.poll_cancelled, true);
+    assert.equal(cancelled.ok, true);
+    assert.equal(cancelled.status, 'inProgress');
+    assert.equal(cancelled.turn_id, start.turn_id);
+
+    const steer = await payload(rpc('tools/call', control('steer', { prompt: 'continue' })));
+    assert.equal(steer.ok, true);
+    assert.equal(steer.turn_id, start.turn_id);
+    const progress = await payload(rpc('tools/call', control('poll')));
+    assert.equal(progress.status, 'inProgress');
+    assert.equal(progress.poll_cancelled, undefined);
+    assert.ok(!JSON.stringify(progress).includes(fakeApiKey));
+
+    // Recover the active turn with only the five most recent events.
+    const activeTurns = async () =>
+      (await payload(rpc('tools/call', { name: 'codex_status', arguments: {} }))).active_turns;
+    const active = await activeTurns();
+    assert.equal(active.length, 1);
+    const [turn] = active;
+    assert.equal(turn.session_id, start.session_id);
+    assert.equal(turn.turn_id, start.turn_id);
+    assert.equal(turn.cwd, repoA);
+    assert.equal(turn.gateway, 'default');
+    assert.equal(turn.model, 'gpt-6.2-sol');
+    assert.equal(turn.reasoning_effort, 'medium');
+    assert.equal(new Date(turn.started_at).toISOString(), turn.started_at);
+    assert.ok(Number.isInteger(turn.elapsed_ms) && turn.elapsed_ms >= 0);
+    assert.equal(turn.elapsed_sec, Number((turn.elapsed_ms / 1000).toFixed(1)));
+    assert.deepEqual(turn.recent_events.map(({ event }) => event), [
+      'cmd start: step 4 [REDACTED]',
+      'cmd start: step 5 [REDACTED]',
+      'cmd start: step 6 [REDACTED]',
+      'cmd start: step 7 [REDACTED]',
+      'steered: continue',
+    ]);
+    for (const { at } of turn.recent_events) {
+      assert.equal(new Date(at).toISOString(), at);
+    }
+
+    const finalPoll = rpc('tools/call', control('poll', { wait_sec: 30 }));
+    notify('notifications/cancelled', { requestId: wait.id });
+    notify('notifications/cancelled', { requestId: 'unknown' });
+    const completed = await payload(finalPoll);
+    assert.equal(completed.status, 'completed');
+    assert.equal(completed.turn_id, start.turn_id);
+    assert.equal(completed.poll_cancelled, undefined);
+    assert.deepEqual(await activeTurns(), []);
+    console.log('PASS: poll cancellation, steering and active turn recovery');
 
     // 2d) MCP Tasks (io.modelcontextprotocol/tasks) + concurrency cap + cancel
     const taskMeta = {

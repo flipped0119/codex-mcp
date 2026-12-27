@@ -33,6 +33,8 @@ OpenAI removed the legacy `codex mcp-server` subcommand in September 2026 in fav
 | `codex_control` | Lifecycle control on any thread: `poll` (live status / disk recovery), `steer` (`turn/steer` mid-turn), `interrupt` (`turn/interrupt`), or `compact` (`thread/compact/start`) |
 | `codex_status` | Inspect CLI version, warm `app-server` status, active turns, live `config.toml` defaults, and dynamic model catalogs |
 
+**Recover a running turn.** Sending `notifications/cancelled` for a pending `codex_control(action="poll", wait_sec=30)` ends only the wait and returns `poll_cancelled: true`. The turn keeps running. After an interruption or context compaction, use `codex_status.active_turns` to find the thread by working directory, model, start time, elapsed time, or its last five redacted events. Reuse its `session_id` to `steer` or `poll` again.
+
 ## Requirements
 
 - Node.js >= 20 (Node 22.15+ / 24+ recommended for built-in `zlib.zstdCompress`)

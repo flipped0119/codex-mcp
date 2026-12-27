@@ -28,6 +28,8 @@
 - `codex_control`：回合与线程控制——`poll`（查进展/磁盘恢复）、`steer`（运行中插话 `turn/steer`）、`interrupt`（优雅中断 `turn/interrupt`）、`compact`（主动远程压缩 `thread/compact/start`）
 - `codex_status`：查看 CLI 版本、常驻 `app-server` 状态、活跃回合、`config.toml` 默认配置与双网关动态模型目录
 
+**找回运行中的回合**。对等待中的 `codex_control(action="poll", wait_sec=30)` 发送 `notifications/cancelled` 只会结束等待并返回 `poll_cancelled: true`，回合仍在运行。会话中断或上下文压缩后，可在 `codex_status` 返回的 `active_turns` 中按工作目录、模型、开始时间、已用时间或最近 5 条脱敏事件找到目标线程，用其 `session_id` 继续 `steer` 或 `poll`。
+
 ## 快速验证
 
 ```bash

@@ -19,6 +19,7 @@ import { ensureMagpieCatalogFile } from './catalog.mjs';
 import {
   buildChildEnv,
   CODEX_BIN,
+  collectSecretsToRedact,
   getConfigFingerprint,
   getIdleTtlMs,
   MAGPIE_BASE_URL,
@@ -87,9 +88,17 @@ export function countActiveTurns() {
   return count;
 }
 
+export function recentEventSummary(rec, limit) {
+  const secrets = collectSecretsToRedact();
+  return rec.recentEvents.slice(-limit).map(({ at, event }) => ({
+    at,
+    event: redactText(event, secrets),
+  }));
+}
+
 export function buildTurnPayloadObject(
   rec,
-  { isBackgroundStart = false, timedOut = false } = {},
+  { isBackgroundStart = false, timedOut = false, pollCancelled = false } = {},
 ) {
   const answer =
     rec.reviewText || rec.lastAgentMessage || rec.deltaBuffer.trim() || '';
@@ -111,12 +120,13 @@ export function buildTurnPayloadObject(
     cwd: rec.cwd,
     duration_ms: elapsedMs,
     ...(timedOut ? { timed_out: true } : {}),
+    ...(pollCancelled ? { poll_cancelled: true } : {}),
     ...(rec.compactedCount > 0 ? { compacted_count: rec.compactedCount } : {}),
     ...(rec.usage ? { usage: rec.usage } : {}),
     ...(rec.fileChanges.length > 0 ? { file_changes: rec.fileChanges } : {}),
     ...(rec.commands.length > 0 ? { commands: rec.commands } : {}),
     ...(rec.status === 'inProgress' && rec.recentEvents.length > 0
-      ? { recent_events: rec.recentEvents.slice(-10) }
+      ? { recent_events: recentEventSummary(rec, 10) }
       : {}),
     ...(rec.eventFile ? { event_file: rec.eventFile } : {}),
     ...(rec.resultFile ? { result_file: rec.resultFile } : {}),

@@ -27,6 +27,7 @@ import {
   latestTurnByThread,
   markThreadLoaded,
   pushRecentEvent,
+  recentEventSummary,
   setProgressEmitter,
 } from './app-server.mjs';
 import { discoverDefaultGatewayModels, discoverMagpieModels } from './catalog.mjs';
@@ -61,6 +62,8 @@ const MCP_TASK_POLL_INTERVAL_MS = 2000;
 
 /** @type {Map<string, { taskId: string, createdAt: string, lastUpdatedAt: string, rec: any }>} */
 const mcpTasksById = new Map();
+/** @type {Map<string | number, AbortController>} */
+const pendingRequestCancels = new Map();
 let clientNegotiatedTasksExtension = false;
 let configWatcher = null;
 let lastNotifiedConfigFingerprint = null;
@@ -486,7 +489,7 @@ async function handleCodexReview(params, meta) {
   return formatTurnPayload(rec, { timedOut });
 }
 
-async function handleCodexControl(params) {
+async function handleCodexControl(params, { signal } = {}) {
   const action = typeof params?.action === 'string' ? params.action.trim() : '';
   const threadId =
     typeof params?.session_id === 'string' ? params.session_id.trim() : '';
@@ -530,16 +533,27 @@ async function handleCodexControl(params) {
     ) {
       const clampedMs = Math.min(300, Math.max(1, waitSec)) * 1000;
       let timer;
-      await Promise.race([
-        rec.donePromise,
-        new Promise((resolve) => {
-          timer = setTimeout(resolve, clampedMs);
-          timer.unref();
-        }),
-      ]);
-      clearTimeout(timer);
+      let onAbort;
+      try {
+        await Promise.race([
+          rec.donePromise,
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, clampedMs);
+            timer.unref();
+          }),
+          new Promise((resolve) => {
+            onAbort = resolve;
+            if (signal?.aborted) resolve();
+            else signal?.addEventListener('abort', onAbort, { once: true });
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+      }
     }
     return formatTurnPayload(rec, {
+      pollCancelled: signal?.aborted,
       isBackgroundStart: rec.status === 'inProgress',
     });
   }
@@ -731,16 +745,24 @@ async function handleCodexStatus(params = {}) {
       discoverDefaultGatewayModels(effectiveDefaultUrl, { forceRefresh }),
     ]);
 
+  const now = Date.now();
   const activeTurns = [...latestTurnByThread.values()]
     .filter((t) => t.status === 'inProgress')
-    .map((t) => ({
-      session_id: t.threadId,
-      turn_id: t.turnId,
-      gateway: t.gateway,
-      model: t.model,
-      cwd: t.cwd,
-      elapsed_ms: Date.now() - t.startedAt,
-    }));
+    .map((t) => {
+      const elapsedMs = Math.max(0, now - t.startedAt);
+      return {
+        session_id: t.threadId,
+        turn_id: t.turnId,
+        cwd: t.cwd,
+        gateway: t.gateway,
+        model: t.model,
+        reasoning_effort: t.reasoningEffort ?? null,
+        started_at: t.createdAt,
+        elapsed_sec: Number((elapsedMs / 1000).toFixed(1)),
+        elapsed_ms: elapsedMs,
+        recent_events: recentEventSummary(t, 5),
+      };
+    });
 
   const status = {
     backend: 'codex-app-server',
@@ -927,7 +949,7 @@ export function buildTools() {
     {
       name: 'codex_control',
       description:
-        'Control an active or existing Codex app-server thread: `poll` (check live progress or collect completed result, restoring from disk after restarts), `steer` (inject mid-turn course-correction via `turn/steer`), `interrupt` (stop active turn via `turn/interrupt`), or `compact` (trigger native `thread/compact/start`).',
+        'Use `poll` for progress or results (including disk recovery), `steer` to guide a running turn, `interrupt` to stop it, or `compact` to compress the thread. Sending `notifications/cancelled` for a poll with `wait_sec` ends only the wait (`poll_cancelled: true`). The turn keeps running for `steer` or another `poll`.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -962,7 +984,7 @@ export function buildTools() {
     {
       name: 'codex_status',
       description:
-        'Inspect local Codex CLI version, persistent `codex app-server` state, active turns, live ~/.codex/config.toml defaults, and dynamic model catalogs via native `model/list` + default & local `magpie` gateways.',
+        'Inspect Codex CLI version, app-server state, config defaults and model catalogs. Recover ongoing turns after interruptions or context compaction via `active_turns` (session_id, turn_id, cwd, gateway, model, reasoning_effort, started_at, elapsed_sec, recent_events).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1003,7 +1025,17 @@ function startConfigFileWatcher() {
 
 async function handleRequest(req) {
   const { id, method, params } = req;
-  if (id === undefined || id === null) return;
+  if (id === undefined || id === null) {
+    if (method === 'notifications/cancelled') {
+      const requestId = params?.requestId;
+      const controller = pendingRequestCancels.get(requestId);
+      if (controller) {
+        pendingRequestCancels.delete(requestId);
+        controller.abort();
+      }
+    }
+    return;
+  }
   try {
     switch (method) {
       case 'initialize': {
@@ -1050,7 +1082,23 @@ async function handleRequest(req) {
         } else if (name === 'codex_review') {
           sendResult(id, await handleCodexReview(args, meta));
         } else if (name === 'codex_control') {
-          sendResult(id, await handleCodexControl(args));
+          const controller =
+            typeof args.action === 'string' &&
+            args.action.trim() === 'poll' &&
+            Number(args.wait_sec) > 0
+              ? new AbortController()
+              : null;
+          if (controller) pendingRequestCancels.set(id, controller);
+          try {
+            const result = await handleCodexControl(args, {
+              signal: controller?.signal,
+            });
+            sendResult(id, result);
+          } finally {
+            if (controller && pendingRequestCancels.get(id) === controller) {
+              pendingRequestCancels.delete(id);
+            }
+          }
         } else if (name === 'codex_status') {
           sendResult(id, await handleCodexStatus(args));
         } else {
