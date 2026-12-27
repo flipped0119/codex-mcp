@@ -316,9 +316,18 @@ export function buildChildEnv(gateway) {
       delete env[key];
     }
   }
+  const localBin = path.join(os.homedir(), '.local', 'bin');
   const extraDirs = [path.dirname(process.execPath), path.dirname(CODEX_BIN)];
+  if (fs.existsSync(localBin)) {
+    extraDirs.push(localBin);
+  }
   const currentPath = env.PATH || '/usr/bin:/bin';
-  env.PATH = [...new Set([...extraDirs, ...currentPath.split(':')])].join(':');
+  env.PATH = [
+    ...new Set([
+      ...extraDirs,
+      ...currentPath.split(path.delimiter).filter(Boolean),
+    ]),
+  ].join(path.delimiter);
 
   const cfg = parseDefaultCodexConfig();
   const noProxyEntries = new Set(

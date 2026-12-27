@@ -18,6 +18,7 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
+import { buildChildEnv } from '../src/config.mjs';
 import {
   closeAllZstdRelays,
   ensureZstdRelayForBaseUrl,
@@ -592,6 +593,25 @@ rl.on('line', (line) => {
     mockGateway.close();
     webhookServer.close();
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// ─── Unit check: buildChildEnv includes ~/.local/bin when present ──
+{
+  const localBin = path.join(os.homedir(), '.local', 'bin');
+  if (fs.existsSync(localBin)) {
+    const prevPath = process.env.PATH;
+    try {
+      process.env.PATH = '/usr/bin:/bin';
+      const childEnv = buildChildEnv('default');
+      const parts = childEnv.PATH.split(path.delimiter);
+      assert.ok(
+        parts.includes(localBin),
+        `expected ${localBin} in child PATH: ${childEnv.PATH}`,
+      );
+    } finally {
+      process.env.PATH = prevPath;
+    }
   }
 }
 
