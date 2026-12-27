@@ -1,0 +1,46 @@
+{
+  "name": "@flipped0119/codex-mcp",
+  "version": "2.2.0",
+  "description": "Zero-dependency MCP stdio server backed by persistent native OpenAI `codex app-server` with MCP Tasks (2026-07-28), dynamic catalog/cwd loading, pooled async zstd relay, and signed webhooks.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "codex-mcp": "bin/codex-mcp.mjs"
+  },
+  "exports": {
+    ".": "./src/server.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "LICENSE",
+    "README.md",
+    "README.zh-CN.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node bin/codex-mcp.mjs",
+    "test": "node test/codex-mcp.test.mjs",
+    "test:live": "node test/codex-mcp.test.mjs --live"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "mcp-tasks",
+    "openai",
+    "codex",
+    "codex-app-server",
+    "claude-code",
+    "coding-agent"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/flipped0119/codex-mcp.git"
+  },
+  "homepage": "https://github.com/flipped0119/codex-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/flipped0119/codex-mcp/issues"
+  }
+}
