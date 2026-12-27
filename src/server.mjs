@@ -797,7 +797,7 @@ async function handleCodexStatus(params = {}) {
 export function buildTools() {
   const cfg = parseDefaultCodexConfig();
   const defaultModel = cfg?.model || 'default';
-  const defaultEffort = cfg?.model_reasoning_effort || 'high';
+  const defaultEffort = cfg?.model_reasoning_effort || 'medium';
   return [
     {
       name: 'codex_exec',
