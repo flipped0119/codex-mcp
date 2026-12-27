@@ -22,6 +22,7 @@ const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const EVENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 let stateDirInitialized = false;
+let tmpSeq = 0;
 const writeQueues = new Map();
 
 function getStateRunsDir() {
@@ -95,6 +96,17 @@ export function appendDiskEvent(sessionId, eventObj) {
   });
 }
 
+export function isProcessAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
 export function writeDiskLatest(sessionId, payloadObj) {
   const paths = statePathsForSession(sessionId);
   if (!paths) return Promise.resolve();
@@ -102,10 +114,45 @@ export function writeDiskLatest(sessionId, payloadObj) {
   const body = redactText(JSON.stringify(payloadObj, null, 2), secrets);
   return enqueueSessionWrite(sessionId, async () => {
     ensureStateRunsDir();
-    const tmp = `${paths.latest}.${process.pid}.${Date.now()}.tmp`;
-    await fs.promises.writeFile(tmp, `${body}\n`, { mode: 0o600 });
-    await fs.promises.rename(tmp, paths.latest);
+    const tmp = `${paths.latest}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
+    try {
+      await fs.promises.writeFile(tmp, `${body}\n`, { mode: 0o600 });
+      await fs.promises.rename(tmp, paths.latest);
+    } catch (err) {
+      try {
+        await fs.promises.unlink(tmp);
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
   });
+}
+
+export function writeDiskLatestSync(sessionId, payloadObj) {
+  const paths = statePathsForSession(sessionId);
+  if (!paths) return;
+  const secrets = collectSecretsToRedact();
+  const body = redactText(JSON.stringify(payloadObj, null, 2), secrets);
+  let tmp = null;
+  try {
+    ensureStateRunsDir();
+    tmp = `${paths.latest}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
+    fs.writeFileSync(tmp, `${body}\n`, { mode: 0o600 });
+    fs.renameSync(tmp, paths.latest);
+  } catch {
+    if (tmp) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export function hasPendingWrite(sessionId) {
+  return writeQueues.has(sessionId);
 }
 
 export function readDiskLatest(sessionId) {

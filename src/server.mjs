@@ -1,11 +1,16 @@
 /**
- * codex-mcp v2.2: Zero-dependency MCP stdio server backed by persistent native
- * OpenAI `codex app-server` (JSON-RPC 2.0 over stdio://).
+ * codex-mcp v2.3: Zero-dependency MCP stdio server & shared local daemon backed
+ * by persistent native OpenAI `codex app-server` (JSON-RPC 2.0 over stdio://).
  *
  * Capabilities:
- * - Native MCP Tasks Extension (`io.modelcontextprotocol/tasks`, 2026-07-28 / SEP-2663)
+ * - Shared local Unix-socket daemon multiplexing multiple concurrent MCP clients
+ *   onto one warm `codex app-server` per gateway (+ standalone stdio fallback)
+ * - Dual-compatible MCP Tasks: standard `capabilities.tasks` + `params.task` +
+ *   `tasks/result` + `tasks/list`, alongside `io.modelcontextprotocol/tasks`
  * - Dynamic working directory loading across repos/worktrees on one warm app-server
  * - Dynamic model catalog & ~/.codex/config.toml mtime hot-reloading (+ list_changed)
+ * - Compact poll payloads with incremental cursor, batch multi-session poll,
+ *   detach-on-timeout, orphan detection, and graceful shutdown flush
  * - Performance: keep-alive pooled async zstd relay, idle TTL auto-reclaim,
  *   concurrency cap, non-blocking disk event persistence, and HMAC webhooks
  */
@@ -21,14 +26,16 @@ import {
   closeAllAppServers,
   countActiveTurns,
   createTurnRecord,
+  finalizeActiveTurnsSync,
+  finalizeTurnArtifacts,
   gatewayByThread,
   getAppServerClient,
+  getClientKey,
   isThreadLoaded,
   latestTurnByThread,
   markThreadLoaded,
   pushRecentEvent,
   recentEventSummary,
-  setProgressEmitter,
 } from './app-server.mjs';
 import { discoverDefaultGatewayModels, discoverMagpieModels } from './catalog.mjs';
 import {
@@ -51,42 +58,71 @@ import {
   validateDirectory,
 } from './config.mjs';
 import {
+  isProcessAlive,
   readDiskLatest,
   resolveAndValidateWebhookUrl,
+  writeDiskLatest,
 } from './persistence.mjs';
 import { closeAllZstdRelays } from './zstd-relay.mjs';
 
 const MCP_TASK_EXTENSION_ID = 'io.modelcontextprotocol/tasks';
 const MCP_TASK_TTL_MS = 30 * 60 * 1000;
 const MCP_TASK_POLL_INTERVAL_MS = 2000;
+const MAX_BATCH_POLL_SESSIONS = 16;
 
-/** @type {Map<string, { taskId: string, createdAt: string, lastUpdatedAt: string, rec: any }>} */
+class JsonRpcError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
+
+/** @type {Map<string, { taskId: string, createdAt: string, lastUpdatedAt: string, ttlMs: number, rec: any }>} */
 const mcpTasksById = new Map();
-/** @type {Map<string | number, AbortController>} */
-const pendingRequestCancels = new Map();
-let clientNegotiatedTasksExtension = false;
+/** @type {Set<{ id: number, send: (msg: any) => void, close: () => void }>} */
+const connectedClients = new Set();
+let nextClientSeq = 1;
+let inflightStarts = 0;
 let configWatcher = null;
 let lastNotifiedConfigFingerprint = null;
+let cachedCodexVersion = undefined;
+let codexVersionInflight = null;
 
-function sendMessage(msg) {
-  process.stdout.write(`${JSON.stringify(msg)}\n`);
+const daemonRuntimeInfo = {
+  mode: 'standalone',
+  pid: process.pid,
+  socket: null,
+};
+
+export function setDaemonRuntimeInfo(info = {}) {
+  if (info.mode === 'daemon' || info.mode === 'standalone') {
+    daemonRuntimeInfo.mode = info.mode;
+  }
+  if (Number.isInteger(info.pid) && info.pid > 0) {
+    daemonRuntimeInfo.pid = info.pid;
+  }
+  if (info.socket !== undefined) {
+    daemonRuntimeInfo.socket = info.socket || null;
+  }
 }
 
-function sendResult(id, result) {
-  sendMessage({ jsonrpc: '2.0', id, result });
+export function getConnectedClientCount() {
+  return connectedClients.size;
 }
 
-function sendError(id, code, message) {
-  sendMessage({ jsonrpc: '2.0', id, error: { code, message } });
+export function shutdownServer(reason = 'mcp_server_shutdown') {
+  if (configWatcher) {
+    try {
+      configWatcher.close();
+    } catch {
+      // ignore
+    }
+    configWatcher = null;
+  }
+  finalizeActiveTurnsSync(reason);
+  closeAllAppServers();
+  closeAllZstdRelays();
 }
-
-setProgressEmitter((progressToken, progress, message) => {
-  sendMessage({
-    jsonrpc: '2.0',
-    method: 'notifications/progress',
-    params: { progressToken, progress, message },
-  });
-});
 
 function buildUserInput(prompt, images, cwd) {
   const input = [{ type: 'text', text: prompt, text_elements: [] }];
@@ -106,29 +142,67 @@ function buildUserInput(prompt, images, cwd) {
 function formatTurnPayload(rec, opts = {}) {
   const payload = buildTurnPayloadObject(rec, opts);
   return {
-    content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+    content: [
+      {
+        type: 'text',
+        text: redactText(JSON.stringify(payload, null, 2)),
+      },
+    ],
     isError: !payload.ok,
   };
 }
 
-function assertConcurrencyCapacity() {
+function reserveConcurrencySlot() {
   const max = getMaxConcurrentTurns();
-  const active = countActiveTurns();
+  const active = countActiveTurns() + inflightStarts;
   if (active >= max) {
     throw new Error(
       `Too many concurrent Codex turns (${active}/${max}); wait for one to finish or interrupt an active turn via codex_control`,
     );
   }
+  inflightStarts += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    inflightStarts = Math.max(0, inflightStarts - 1);
+  };
 }
 
-// ─── MCP Tasks Extension (io.modelcontextprotocol/tasks, 2026-07-28) ──
+async function runGatewayPreChecks(gateway, model) {
+  if (gateway === 'default') {
+    const cfg = parseDefaultCodexConfig();
+    const envKeyName = cfg?.env_key?.trim();
+    if (envKeyName && !readProviderApiKey(cfg)) {
+      throw new Error(
+        `Missing API key for default provider: config.toml specifies env_key="${envKeyName}", but neither ${envKeyName}, OPENAI_API_KEY, nor CODEX_MCP_API_KEY_FILE is set.`,
+      );
+    }
+  } else if (gateway === 'magpie' && model) {
+    const catalog = await discoverMagpieModels();
+    if (
+      catalog?.reachable &&
+      Array.isArray(catalog.models) &&
+      catalog.models.length > 0
+    ) {
+      const slugs = catalog.models.map((m) => m.slug);
+      if (!slugs.includes(model)) {
+        throw new Error(
+          `Unknown Magpie model "${model}". Available models: ${slugs.join(', ')}`,
+        );
+      }
+    }
+  }
+}
 
-function clientSupportsMcpTasks(meta) {
+// ─── Dual-Compatible MCP Tasks (Standard MCP Tasks + io.modelcontextprotocol/tasks) ──
+
+function clientSupportsTasksExtension(clientCtx, meta) {
   const perReq =
     meta?.['io.modelcontextprotocol/clientCapabilities']?.extensions?.[
       MCP_TASK_EXTENSION_ID
     ];
-  return perReq !== undefined || clientNegotiatedTasksExtension;
+  return perReq !== undefined || clientCtx.clientNegotiatedTasksExtension;
 }
 
 function mapTurnStatusToMcpTaskStatus(turnStatus) {
@@ -138,13 +212,29 @@ function mapTurnStatusToMcpTaskStatus(turnStatus) {
   return 'completed';
 }
 
-function createMcpTaskHandle(rec) {
+function formatTaskStatusMessage(rec, status) {
+  const lastEv = rec.recentEvents.at(-1)?.event;
+  return status === 'working'
+    ? lastEv
+      ? `Codex working: ${redactText(lastEv).slice(0, 160)}`
+      : `Codex ${rec.model || 'default'} working (session_id=${rec.threadId})`
+    : `Codex ${status} (${rec.durationMs ?? 0}ms, session_id=${rec.threadId})`;
+}
+
+function createMcpTaskEntry(rec, requestedTtlMs = null) {
   const taskId = crypto.randomBytes(18).toString('base64url');
+  const ttlMs =
+    typeof requestedTtlMs === 'number' &&
+    Number.isFinite(requestedTtlMs) &&
+    requestedTtlMs > 0
+      ? Math.trunc(requestedTtlMs)
+      : MCP_TASK_TTL_MS;
   rec.taskId = taskId;
   const entry = {
     taskId,
     createdAt: rec.createdAt,
     lastUpdatedAt: rec.lastUpdatedAt,
+    ttlMs,
     rec,
   };
   mcpTasksById.set(taskId, entry);
@@ -156,21 +246,46 @@ function createMcpTaskHandle(rec) {
       }
     }
   }
+  return entry;
+}
+
+function formatStandardCreateTaskResult(entry) {
+  const { rec } = entry;
+  return {
+    task: {
+      taskId: entry.taskId,
+      status: 'working',
+      createdAt: entry.createdAt,
+      lastUpdatedAt: entry.lastUpdatedAt,
+      ttl: entry.ttlMs,
+      pollInterval: MCP_TASK_POLL_INTERVAL_MS,
+      statusMessage: `Codex ${rec.model || 'default'} running (session_id=${rec.threadId})`,
+    },
+  };
+}
+
+function formatExtensionCreateTaskResult(entry) {
+  const { rec } = entry;
   return {
     resultType: 'task',
-    taskId,
+    taskId: entry.taskId,
     status: 'working',
     createdAt: entry.createdAt,
     lastUpdatedAt: entry.lastUpdatedAt,
-    ttlMs: MCP_TASK_TTL_MS,
+    ttlMs: entry.ttlMs,
     pollIntervalMs: MCP_TASK_POLL_INTERVAL_MS,
     statusMessage: `Codex ${rec.model || 'default'} running (session_id=${rec.threadId})`,
   };
 }
 
-function formatBackgroundStartResult(rec, meta) {
-  if (clientSupportsMcpTasks(meta)) {
-    return createMcpTaskHandle(rec);
+function formatBackgroundStartResult(rec, clientCtx, meta, taskAugmentation) {
+  if (taskAugmentation && typeof taskAugmentation === 'object') {
+    const entry = createMcpTaskEntry(rec, taskAugmentation.ttl);
+    return formatStandardCreateTaskResult(entry);
+  }
+  if (clientSupportsTasksExtension(clientCtx, meta)) {
+    const entry = createMcpTaskEntry(rec);
+    return formatExtensionCreateTaskResult(entry);
   }
   return formatTurnPayload(rec, { isBackgroundStart: true });
 }
@@ -181,82 +296,206 @@ function syncTaskUpdated(rec, iso) {
   }
 }
 
-function handleTasksGet(params) {
-  const taskId = typeof params?.taskId === 'string' ? params.taskId.trim() : '';
-  const entry = taskId ? mcpTasksById.get(taskId) : null;
-  if (!entry) {
-    throw new Error(`Unknown MCP taskId: ${taskId}`);
-  }
+function serializeTaskEntry(entry, { includeResult = false } = {}) {
   const { rec } = entry;
   const status = mapTurnStatusToMcpTaskStatus(rec.status);
-  const lastEv = rec.recentEvents.at(-1)?.event;
+  const ttlMs = entry.ttlMs ?? MCP_TASK_TTL_MS;
   const base = {
     taskId: entry.taskId,
     status,
     createdAt: entry.createdAt,
     lastUpdatedAt: rec.lastUpdatedAt,
-    ttlMs: MCP_TASK_TTL_MS,
+    ttl: ttlMs,
+    ttlMs,
+    pollInterval: MCP_TASK_POLL_INTERVAL_MS,
     pollIntervalMs: MCP_TASK_POLL_INTERVAL_MS,
-    statusMessage:
-      status === 'working'
-        ? lastEv
-          ? `Codex working: ${redactText(lastEv).slice(0, 160)}`
-          : `Codex ${rec.model || 'default'} working (session_id=${rec.threadId})`
-        : `Codex ${status} (${rec.durationMs ?? 0}ms, session_id=${rec.threadId})`,
+    statusMessage: formatTaskStatusMessage(rec, status),
   };
-  if (status === 'working') return base;
-  return { ...base, result: formatTurnPayload(rec) };
+  if (includeResult && status !== 'working') {
+    return { ...base, result: formatTurnPayload(rec) };
+  }
+  return base;
+}
+
+function handleTasksGet(params) {
+  const taskId = typeof params?.taskId === 'string' ? params.taskId.trim() : '';
+  const entry = taskId ? mcpTasksById.get(taskId) : null;
+  if (!entry) {
+    throw new JsonRpcError(-32602, `Unknown MCP taskId: ${taskId}`);
+  }
+  return serializeTaskEntry(entry, { includeResult: true });
+}
+
+function handleTasksList() {
+  const tasks = [];
+  for (const entry of mcpTasksById.values()) {
+    tasks.push(serializeTaskEntry(entry, { includeResult: false }));
+  }
+  return { tasks };
+}
+
+async function handleTasksResult(params, { signal } = {}) {
+  const taskId = typeof params?.taskId === 'string' ? params.taskId.trim() : '';
+  const entry = taskId ? mcpTasksById.get(taskId) : null;
+  if (!entry) {
+    throw new JsonRpcError(-32602, `Unknown MCP taskId: ${taskId}`);
+  }
+  const { rec } = entry;
+  if (rec.status === 'inProgress') {
+    let onAbort;
+    try {
+      await Promise.race([
+        rec.donePromise,
+        new Promise((resolve) => {
+          onAbort = resolve;
+          if (signal?.aborted) resolve();
+          else signal?.addEventListener('abort', onAbort, { once: true });
+        }),
+      ]);
+    } finally {
+      if (onAbort) signal?.removeEventListener('abort', onAbort);
+    }
+  }
+  if (signal?.aborted) {
+    return null;
+  }
+  if (rec.status === 'inProgress') {
+    return null;
+  }
+  return formatTurnPayload(rec);
 }
 
 async function handleTasksCancel(params) {
   const taskId = typeof params?.taskId === 'string' ? params.taskId.trim() : '';
   const entry = taskId ? mcpTasksById.get(taskId) : null;
-  if (!entry) return {};
+  if (!entry) {
+    throw new JsonRpcError(-32602, `Unknown MCP taskId: ${taskId}`);
+  }
   const { rec } = entry;
-  if (rec.status === 'inProgress') {
-    try {
-      const client = await getAppServerClient(rec.gateway);
-      await client.request('turn/interrupt', {
-        threadId: rec.threadId,
-        turnId: rec.turnId,
-      });
-    } catch {
-      // cooperative cancel: best-effort
+  if (rec.status !== 'inProgress') {
+    const terminal = mapTurnStatusToMcpTaskStatus(rec.status);
+    throw new JsonRpcError(
+      -32602,
+      `Cannot cancel task ${taskId}: already in terminal status "${terminal}"`,
+    );
+  }
+  const client = await getAppServerClient(rec.gateway, {
+    disableNestedMcp: rec.disableNestedMcp,
+  });
+  try {
+    await client.request('turn/interrupt', {
+      threadId: rec.threadId,
+      turnId: rec.turnId,
+    });
+  } catch (err) {
+    if (rec.status === 'inProgress') {
+      throw new JsonRpcError(
+        -32603,
+        `Failed to interrupt task ${taskId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
-  return {};
+  if (rec.status === 'inProgress') {
+    let timer;
+    try {
+      await Promise.race([
+        rec.donePromise,
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, 2000);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  if (rec.status === 'inProgress' && !rec.finalized) {
+    rec.status = 'interrupted';
+    rec.completedAt = Date.now();
+    rec.durationMs = Math.max(0, rec.completedAt - rec.startedAt);
+    if (client.activeTurnByThread.get(rec.threadId) === rec) {
+      client.activeTurnByThread.delete(rec.threadId);
+    }
+    finalizeTurnArtifacts(rec);
+    rec.resolveDone(rec);
+  }
+  return serializeTaskEntry(entry, { includeResult: false });
 }
 
-async function waitForTurnOrTimeout(client, rec, timeoutMs) {
+async function waitForTurnOrTimeout(client, rec, timeoutMs, onTimeout = 'detach') {
   let timer;
-  const result = await Promise.race([
-    rec.donePromise.then(() => ({ timedOut: false })),
-    new Promise((resolve) => {
-      timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs);
-      timer.unref();
-    }),
-  ]);
-  clearTimeout(timer);
-  if (result.timedOut && rec.status === 'inProgress') {
-    await client
-      .request('turn/interrupt', {
-        threadId: rec.threadId,
-        turnId: rec.turnId,
-      })
-      .catch(() => {});
+  try {
+    const result = await Promise.race([
+      rec.donePromise.then(() => ({ timedOut: false })),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs);
+        timer.unref();
+      }),
+    ]);
+    clearTimeout(timer);
+    if (result.timedOut && rec.status === 'inProgress') {
+      if (onTimeout === 'interrupt') {
+        await client
+          .request('turn/interrupt', {
+            threadId: rec.threadId,
+            turnId: rec.turnId,
+          })
+          .catch(() => {});
+        return { timedOut: true, detachedOnTimeout: false };
+      }
+      return { timedOut: false, detachedOnTimeout: true };
+    }
+    return { timedOut: false, detachedOnTimeout: false };
+  } finally {
+    clearTimeout(timer);
+    rec.progressToken = null;
+    rec.emitProgress = null;
   }
-  return result.timedOut;
+}
+
+function resolveDiskTurn(threadId) {
+  const fromDisk = readDiskLatest(threadId);
+  if (!fromDisk) return null;
+  const ownerPid = Number(fromDisk.owner_pid);
+  const appServerPid =
+    fromDisk.app_server_pid !== undefined && fromDisk.app_server_pid !== null
+      ? Number(fromDisk.app_server_pid)
+      : null;
+  const isOrphaned =
+    fromDisk.status === 'inProgress' &&
+    (ownerPid === process.pid ||
+      !isProcessAlive(ownerPid) ||
+      (appServerPid !== null && !isProcessAlive(appServerPid)));
+  if (isOrphaned) {
+    const orphanMsg =
+      'Owning codex-mcp process is no longer running; use codex_resume with this session_id to continue.';
+    const errors = Array.isArray(fromDisk.errors) ? [...fromDisk.errors] : [];
+    if (!errors.includes(orphanMsg)) {
+      errors.push(orphanMsg);
+    }
+    const orphaned = {
+      ...fromDisk,
+      ok: false,
+      status: 'orphaned',
+      resumable: true,
+      restored_from_disk: true,
+      errors,
+    };
+    const { restored_from_disk: _skip, ...toPersist } = orphaned;
+    void writeDiskLatest(threadId, toPersist);
+    return orphaned;
+  }
+  return { ...fromDisk, restored_from_disk: true };
 }
 
 // ─── Tool Handlers ────────────────────────────────────────────────────
 
-async function handleCodexExec(params, meta) {
+async function handleCodexExec(params, meta, clientCtx, taskAugmentation) {
   const prompt = typeof params?.prompt === 'string' ? params.prompt.trim() : '';
   if (!prompt) {
     throw new Error('`prompt` is required and must be a non-empty string');
   }
-  assertConcurrencyCapacity();
-  const cwd = validateDirectory(params.cwd);
+  const cwd = validateDirectory(params.cwd, clientCtx.defaultCwd);
   const gateway = params.gateway === 'magpie' ? 'magpie' : 'default';
   const sandbox = ['read-only', 'workspace-write', 'danger-full-access'].includes(
     params.sandbox,
@@ -272,59 +511,113 @@ async function handleCodexExec(params, meta) {
     ['low', 'medium', 'high', 'xhigh'].includes(params.reasoning_effort.trim())
       ? params.reasoning_effort.trim()
       : null;
-  const background = params.background === true;
+  const isTaskAugmented = Boolean(
+    taskAugmentation && typeof taskAugmentation === 'object',
+  );
+  const background = params.background === true || isTaskAugmented;
+  const onTimeout = params.on_timeout === 'interrupt' ? 'interrupt' : 'detach';
+  const verbose = params.verbose === true;
+  const disableNestedMcp = params.disable_nested_mcp === true;
   const webhookUrl = resolveAndValidateWebhookUrl(params.webhook_url);
   const timeoutMs = clampTimeoutMs(params.timeout_sec);
 
-  const client = await getAppServerClient(gateway, {
-    disableNestedMcp: params.disable_nested_mcp === true,
-  });
+  const releaseSlot = reserveConcurrencySlot();
+  let client;
+  let rec = null;
+  try {
+    await runGatewayPreChecks(gateway, model);
 
-  const threadRes = await client.request('thread/start', {
-    cwd,
-    model,
-    approvalPolicy: 'never',
-    sandbox,
-    ephemeral: false,
-  });
-  const threadId = threadRes?.thread?.id;
-  if (!threadId) {
-    throw new Error('codex app-server thread/start did not return thread.id');
+    client = await getAppServerClient(gateway, { disableNestedMcp });
+
+    const threadRes = await client.request('thread/start', {
+      cwd,
+      model,
+      approvalPolicy: 'never',
+      sandbox,
+      ephemeral: false,
+    });
+    const threadId = threadRes?.thread?.id;
+    if (!threadId) {
+      throw new Error('codex app-server thread/start did not return thread.id');
+    }
+    markThreadLoaded(client.clientKey, threadId);
+
+    const turnRes = await client.request(
+      'turn/start',
+      {
+        threadId,
+        input: buildUserInput(prompt, params.images, cwd),
+        cwd,
+        approvalPolicy: 'never',
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+      },
+      30_000,
+      {
+        onResponse: (res) => {
+          const turnId = res?.turn?.id;
+          if (!turnId) return;
+          rec = createTurnRecord({
+            threadId,
+            turnId,
+            gateway,
+            tool: 'exec',
+            sandbox,
+            disableNestedMcp,
+            appServerPid: client.child?.pid ?? null,
+            model: model || threadRes.model || null,
+            reasoningEffort: effort || threadRes.reasoningEffort || null,
+            cwd,
+            progressToken: background ? null : meta?.progressToken,
+            emitProgress: clientCtx.emitProgress,
+            webhookUrl,
+            onTaskUpdated: syncTaskUpdated,
+          });
+          client.registerTurn(rec);
+          releaseSlot();
+        },
+      },
+    );
+    const turnId = turnRes?.turn?.id;
+    if (!turnId) {
+      throw new Error('codex app-server turn/start did not return turn.id');
+    }
+    if (!rec) {
+      rec = createTurnRecord({
+        threadId,
+        turnId,
+        gateway,
+        tool: 'exec',
+        sandbox,
+        disableNestedMcp,
+        appServerPid: client.child?.pid ?? null,
+        model: model || threadRes.model || null,
+        reasoningEffort: effort || threadRes.reasoningEffort || null,
+        cwd,
+        progressToken: background ? null : meta?.progressToken,
+        emitProgress: clientCtx.emitProgress,
+        webhookUrl,
+        onTaskUpdated: syncTaskUpdated,
+      });
+      client.registerTurn(rec);
+    }
+  } finally {
+    releaseSlot();
   }
-  markThreadLoaded(gateway, threadId);
 
-  const turnRes = await client.request('turn/start', {
-    threadId,
-    input: buildUserInput(prompt, params.images, cwd),
-    cwd,
-    approvalPolicy: 'never',
-    ...(model ? { model } : {}),
-    ...(effort ? { effort } : {}),
-  });
-  const turnId = turnRes?.turn?.id;
-  if (!turnId) {
-    throw new Error('codex app-server turn/start did not return turn.id');
+  if (background) {
+    return formatBackgroundStartResult(rec, clientCtx, meta, taskAugmentation);
   }
-
-  const rec = createTurnRecord({
-    threadId,
-    turnId,
-    gateway,
-    model: model || threadRes.model || null,
-    reasoningEffort: effort || threadRes.reasoningEffort || null,
-    cwd,
-    progressToken: background ? null : meta?.progressToken,
-    webhookUrl,
-    onTaskUpdated: syncTaskUpdated,
-  });
-  client.registerTurn(rec);
-
-  if (background) return formatBackgroundStartResult(rec, meta);
-  const timedOut = await waitForTurnOrTimeout(client, rec, timeoutMs);
-  return formatTurnPayload(rec, { timedOut });
+  const { timedOut, detachedOnTimeout } = await waitForTurnOrTimeout(
+    client,
+    rec,
+    timeoutMs,
+    onTimeout,
+  );
+  return formatTurnPayload(rec, { timedOut, detachedOnTimeout, verbose });
 }
 
-async function handleCodexResume(params, meta) {
+async function handleCodexResume(params, meta, clientCtx, taskAugmentation) {
   const threadId =
     typeof params?.session_id === 'string' ? params.session_id.trim() : '';
   const prompt = typeof params?.prompt === 'string' ? params.prompt.trim() : '';
@@ -334,14 +627,17 @@ async function handleCodexResume(params, meta) {
   if (!prompt) {
     throw new Error('`prompt` is required and must be a non-empty string');
   }
-  assertConcurrencyCapacity();
-  const cwd = validateDirectory(params.cwd);
+  const cwd = validateDirectory(params.cwd, clientCtx.defaultCwd);
+  const prevRec = latestTurnByThread.get(threadId) || null;
   const gateway =
     params.gateway === 'magpie'
       ? 'magpie'
       : params.gateway === 'default'
         ? 'default'
-        : gatewayByThread.get(threadId) || 'default';
+        : prevRec?.gateway ||
+          gatewayByThread.get(threadId) ||
+          readDiskLatest(threadId)?.gateway ||
+          'default';
   const model =
     typeof params.model === 'string' && params.model.trim()
       ? params.model.trim()
@@ -351,67 +647,165 @@ async function handleCodexResume(params, meta) {
     ['low', 'medium', 'high', 'xhigh'].includes(params.reasoning_effort.trim())
       ? params.reasoning_effort.trim()
       : null;
-  const background = params.background === true;
+  const isTaskAugmented = Boolean(
+    taskAugmentation && typeof taskAugmentation === 'object',
+  );
+  const background = params.background === true || isTaskAugmented;
+  const onTimeout = params.on_timeout === 'interrupt' ? 'interrupt' : 'detach';
+  const verbose = params.verbose === true;
+  const disableNestedMcp = params.disable_nested_mcp === true;
   const webhookUrl = resolveAndValidateWebhookUrl(params.webhook_url);
   const timeoutMs = clampTimeoutMs(params.timeout_sec);
 
-  const client = await getAppServerClient(gateway, {
-    disableNestedMcp: params.disable_nested_mcp === true,
-  });
+  const releaseSlot = reserveConcurrencySlot();
+  let client;
+  let rec = null;
+  try {
+    await runGatewayPreChecks(gateway, model);
 
-  let resumedModel = null;
-  let resumedEffort = null;
-  if (!isThreadLoaded(gateway, threadId)) {
-    const resumeRes = await client.request('thread/resume', {
-      threadId,
-      cwd,
-      approvalPolicy: 'never',
-      excludeTurns: true,
-      ...(model ? { model } : {}),
-    });
-    resumedModel = resumeRes?.model ?? null;
-    resumedEffort = resumeRes?.reasoningEffort ?? null;
-    markThreadLoaded(gateway, threadId);
-  } else {
-    const prev = latestTurnByThread.get(threadId);
-    resumedModel = prev?.model ?? null;
-    resumedEffort = prev?.reasoningEffort ?? null;
+    client = await getAppServerClient(gateway, { disableNestedMcp });
+
+    let resumedModel = null;
+    let resumedEffort = null;
+    if (!isThreadLoaded(client.clientKey, threadId)) {
+      const resumeRes = await client.request('thread/resume', {
+        threadId,
+        cwd,
+        approvalPolicy: 'never',
+        excludeTurns: true,
+        ...(model ? { model } : {}),
+      });
+      resumedModel = resumeRes?.model ?? null;
+      resumedEffort = resumeRes?.reasoningEffort ?? null;
+      markThreadLoaded(client.clientKey, threadId);
+    } else {
+      resumedModel = prevRec?.model ?? null;
+      resumedEffort = prevRec?.reasoningEffort ?? null;
+    }
+
+    const turnRes = await client.request(
+      'turn/start',
+      {
+        threadId,
+        input: buildUserInput(prompt, params.images, cwd),
+        cwd,
+        approvalPolicy: 'never',
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+      },
+      30_000,
+      {
+        onResponse: (res) => {
+          const turnId = res?.turn?.id;
+          if (!turnId) return;
+          rec = createTurnRecord({
+            threadId,
+            turnId,
+            gateway,
+            tool: 'resume',
+            sandbox: prevRec?.sandbox ?? null,
+            disableNestedMcp,
+            appServerPid: client.child?.pid ?? null,
+            model: model || resumedModel,
+            reasoningEffort: effort || resumedEffort,
+            cwd,
+            progressToken: background ? null : meta?.progressToken,
+            emitProgress: clientCtx.emitProgress,
+            webhookUrl,
+            onTaskUpdated: syncTaskUpdated,
+          });
+          client.registerTurn(rec);
+          releaseSlot();
+        },
+      },
+    );
+    const turnId = turnRes?.turn?.id;
+    if (!turnId) {
+      throw new Error('codex app-server turn/start did not return turn.id');
+    }
+    if (!rec) {
+      rec = createTurnRecord({
+        threadId,
+        turnId,
+        gateway,
+        tool: 'resume',
+        sandbox: prevRec?.sandbox ?? null,
+        disableNestedMcp,
+        appServerPid: client.child?.pid ?? null,
+        model: model || resumedModel,
+        reasoningEffort: effort || resumedEffort,
+        cwd,
+        progressToken: background ? null : meta?.progressToken,
+        emitProgress: clientCtx.emitProgress,
+        webhookUrl,
+        onTaskUpdated: syncTaskUpdated,
+      });
+      client.registerTurn(rec);
+    }
+  } finally {
+    releaseSlot();
   }
 
-  const turnRes = await client.request('turn/start', {
-    threadId,
-    input: buildUserInput(prompt, params.images, cwd),
-    cwd,
-    approvalPolicy: 'never',
-    ...(model ? { model } : {}),
-    ...(effort ? { effort } : {}),
-  });
-  const turnId = turnRes?.turn?.id;
-  if (!turnId) {
-    throw new Error('codex app-server turn/start did not return turn.id');
+  if (background) {
+    return formatBackgroundStartResult(rec, clientCtx, meta, taskAugmentation);
   }
-
-  const rec = createTurnRecord({
-    threadId,
-    turnId,
-    gateway,
-    model: model || resumedModel,
-    reasoningEffort: effort || resumedEffort,
-    cwd,
-    progressToken: background ? null : meta?.progressToken,
-    webhookUrl,
-    onTaskUpdated: syncTaskUpdated,
-  });
-  client.registerTurn(rec);
-
-  if (background) return formatBackgroundStartResult(rec, meta);
-  const timedOut = await waitForTurnOrTimeout(client, rec, timeoutMs);
-  return formatTurnPayload(rec, { timedOut });
+  const { timedOut, detachedOnTimeout } = await waitForTurnOrTimeout(
+    client,
+    rec,
+    timeoutMs,
+    onTimeout,
+  );
+  return formatTurnPayload(rec, { timedOut, detachedOnTimeout, verbose });
 }
 
-async function handleCodexReview(params, meta) {
-  assertConcurrencyCapacity();
-  const cwd = validateDirectory(params?.cwd);
+function buildReviewTarget({ base, commit, title, prompt, uncommitted }) {
+  if (base && commit) {
+    throw new Error(
+      'Cannot specify both `base` and `commit` in codex_review; choose one review target.',
+    );
+  }
+  if (uncommitted === true && (base || commit)) {
+    throw new Error(
+      'Cannot combine `uncommitted: true` with `base` or `commit` in codex_review; choose one review target.',
+    );
+  }
+  if (uncommitted === false && !base && !commit && !prompt) {
+    throw new Error(
+      'Cannot set `uncommitted: false` without specifying `base`, `commit`, or `prompt` in codex_review.',
+    );
+  }
+  if (prompt && commit) {
+    return {
+      type: 'custom',
+      instructions: `Review the changes introduced by commit ${commit}${title ? ` (${title})` : ''} (inspect via \`git show ${commit}\`). Follow these review instructions:\n\n${prompt}`,
+    };
+  }
+  if (prompt && base) {
+    return {
+      type: 'custom',
+      instructions: `Review all changes on the current branch relative to base branch "${base}" (inspect via \`git diff ${base}...HEAD\`). Follow these review instructions:\n\n${prompt}`,
+    };
+  }
+  if (prompt && uncommitted === true) {
+    return {
+      type: 'custom',
+      instructions: `Review all uncommitted changes (staged, unstaged, and untracked files; inspect via \`git status\` and \`git diff\`). Follow these review instructions:\n\n${prompt}`,
+    };
+  }
+  if (commit) {
+    return { type: 'commit', sha: commit, title: title || null };
+  }
+  if (base) {
+    return { type: 'baseBranch', branch: base };
+  }
+  if (prompt) {
+    return { type: 'custom', instructions: prompt };
+  }
+  return { type: 'uncommittedChanges' };
+}
+
+async function handleCodexReview(params, meta, clientCtx, taskAugmentation) {
+  const cwd = validateDirectory(params?.cwd, clientCtx.defaultCwd);
   const gateway = params?.gateway === 'magpie' ? 'magpie' : 'default';
   const model =
     typeof params?.model === 'string' && params.model.trim()
@@ -422,7 +816,13 @@ async function handleCodexReview(params, meta) {
     ['low', 'medium', 'high', 'xhigh'].includes(params.reasoning_effort.trim())
       ? params.reasoning_effort.trim()
       : null;
-  const background = params?.background === true;
+  const isTaskAugmented = Boolean(
+    taskAugmentation && typeof taskAugmentation === 'object',
+  );
+  const background = params?.background === true || isTaskAugmented;
+  const onTimeout = params?.on_timeout === 'interrupt' ? 'interrupt' : 'detach';
+  const verbose = params?.verbose === true;
+  const disableNestedMcp = params?.disable_nested_mcp !== false;
   const webhookUrl = resolveAndValidateWebhookUrl(params?.webhook_url);
   const timeoutMs = clampTimeoutMs(params?.timeout_sec);
 
@@ -430,71 +830,275 @@ async function handleCodexReview(params, meta) {
   const commit = typeof params?.commit === 'string' ? params.commit.trim() : '';
   const title = typeof params?.title === 'string' ? params.title.trim() : '';
   const prompt = typeof params?.prompt === 'string' ? params.prompt.trim() : '';
+  const uncommitted = params?.uncommitted;
 
-  let target;
-  if (commit) {
-    target = { type: 'commit', sha: commit, title: title || null };
-  } else if (base) {
-    target = { type: 'baseBranch', branch: base };
-  } else if (prompt) {
-    target = { type: 'custom', instructions: prompt };
-  } else {
-    target = { type: 'uncommittedChanges' };
+  const target = buildReviewTarget({ base, commit, title, prompt, uncommitted });
+
+  const releaseSlot = reserveConcurrencySlot();
+  let client;
+  let rec = null;
+  try {
+    await runGatewayPreChecks(gateway, model);
+
+    client = await getAppServerClient(gateway, { disableNestedMcp });
+
+    const threadRes = await client.request('thread/start', {
+      cwd,
+      model,
+      approvalPolicy: 'never',
+      sandbox: 'read-only',
+      ephemeral: false,
+      ...(effort ? { config: { model_reasoning_effort: effort } } : {}),
+    });
+    const threadId = threadRes?.thread?.id;
+    if (!threadId) {
+      throw new Error('codex app-server thread/start did not return thread.id');
+    }
+    markThreadLoaded(client.clientKey, threadId);
+
+    const reviewRes = await client.request(
+      'review/start',
+      {
+        threadId,
+        target,
+        delivery: 'inline',
+      },
+      30_000,
+      {
+        onResponse: (res) => {
+          const reviewThreadId = res?.reviewThreadId || threadId;
+          const turnId = res?.turn?.id;
+          if (!turnId) return;
+          if (reviewThreadId !== threadId) {
+            markThreadLoaded(client.clientKey, reviewThreadId);
+          }
+          rec = createTurnRecord({
+            threadId: reviewThreadId,
+            turnId,
+            gateway,
+            tool: 'review',
+            sandbox: 'read-only',
+            disableNestedMcp,
+            appServerPid: client.child?.pid ?? null,
+            model: model || threadRes.model || null,
+            reasoningEffort: effort || threadRes.reasoningEffort || null,
+            cwd,
+            progressToken: background ? null : meta?.progressToken,
+            emitProgress: clientCtx.emitProgress,
+            webhookUrl,
+            onTaskUpdated: syncTaskUpdated,
+          });
+          client.registerTurn(rec);
+          releaseSlot();
+        },
+      },
+    );
+    const reviewThreadId = reviewRes?.reviewThreadId || threadId;
+    const turnId = reviewRes?.turn?.id;
+    if (!turnId) {
+      throw new Error('codex app-server review/start did not return turn.id');
+    }
+    if (!rec) {
+      if (reviewThreadId !== threadId) {
+        markThreadLoaded(client.clientKey, reviewThreadId);
+      }
+      rec = createTurnRecord({
+        threadId: reviewThreadId,
+        turnId,
+        gateway,
+        tool: 'review',
+        sandbox: 'read-only',
+        disableNestedMcp,
+        appServerPid: client.child?.pid ?? null,
+        model: model || threadRes.model || null,
+        reasoningEffort: effort || threadRes.reasoningEffort || null,
+        cwd,
+        progressToken: background ? null : meta?.progressToken,
+        emitProgress: clientCtx.emitProgress,
+        webhookUrl,
+        onTaskUpdated: syncTaskUpdated,
+      });
+      client.registerTurn(rec);
+    }
+  } finally {
+    releaseSlot();
   }
 
-  const client = await getAppServerClient(gateway, {
-    disableNestedMcp: params?.disable_nested_mcp === true,
-  });
-
-  const threadRes = await client.request('thread/start', {
-    cwd,
-    model,
-    approvalPolicy: 'never',
-    sandbox: 'read-only',
-    ephemeral: false,
-    ...(effort ? { config: { model_reasoning_effort: effort } } : {}),
-  });
-  const threadId = threadRes?.thread?.id;
-  if (!threadId) {
-    throw new Error('codex app-server thread/start did not return thread.id');
+  if (background) {
+    return formatBackgroundStartResult(rec, clientCtx, meta, taskAugmentation);
   }
-  markThreadLoaded(gateway, threadId);
-
-  const reviewRes = await client.request('review/start', {
-    threadId,
-    target,
-    delivery: 'inline',
-  });
-  const reviewThreadId = reviewRes?.reviewThreadId || threadId;
-  const turnId = reviewRes?.turn?.id;
-  if (!turnId) {
-    throw new Error('codex app-server review/start did not return turn.id');
-  }
-
-  const rec = createTurnRecord({
-    threadId: reviewThreadId,
-    turnId,
-    gateway,
-    model: model || threadRes.model || null,
-    reasoningEffort: effort || threadRes.reasoningEffort || null,
-    cwd,
-    progressToken: background ? null : meta?.progressToken,
-    webhookUrl,
-    onTaskUpdated: syncTaskUpdated,
-  });
-  client.registerTurn(rec);
-
-  if (background) return formatBackgroundStartResult(rec, meta);
-  const timedOut = await waitForTurnOrTimeout(client, rec, timeoutMs);
-  return formatTurnPayload(rec, { timedOut });
+  const { timedOut, detachedOnTimeout } = await waitForTurnOrTimeout(
+    client,
+    rec,
+    timeoutMs,
+    onTimeout,
+  );
+  return formatTurnPayload(rec, { timedOut, detachedOnTimeout, verbose });
 }
 
-async function handleCodexControl(params, { signal } = {}) {
+function parseSinceCursor(raw) {
+  if (raw === undefined || raw === null) return null;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 ? n : null;
+}
+
+async function handleBatchPoll(params, { signal } = {}) {
+  const rawList = params.session_ids;
+  if (!Array.isArray(rawList) || rawList.length === 0) {
+    throw new Error(
+      '`session_ids` must be a non-empty array of 1 to 16 session IDs',
+    );
+  }
+  const sessionIds = [
+    ...new Set(
+      rawList
+        .map((s) => (typeof s === 'string' ? s.trim() : ''))
+        .filter(Boolean),
+    ),
+  ];
+  if (sessionIds.length === 0 || sessionIds.length > MAX_BATCH_POLL_SESSIONS) {
+    throw new Error(
+      `\`session_ids\` must contain between 1 and ${MAX_BATCH_POLL_SESSIONS} non-empty session IDs`,
+    );
+  }
+
+  const waitMode = params.wait_mode === 'all' ? 'all' : 'any';
+  const waitSec = Number(params.wait_sec);
+  const verbose = params.verbose === true;
+  const sinceCursor = parseSinceCursor(params.since_cursor);
+
+  const diskCache = new Map();
+  const liveInProgress = [];
+  let alreadyTerminalCount = 0;
+
+  for (const sid of sessionIds) {
+    const rec = latestTurnByThread.get(sid) || null;
+    if (rec) {
+      if (rec.status === 'inProgress') {
+        liveInProgress.push(rec);
+      } else {
+        alreadyTerminalCount += 1;
+      }
+    } else {
+      const fromDisk = resolveDiskTurn(sid);
+      diskCache.set(sid, fromDisk);
+      if (!fromDisk || fromDisk.status !== 'inProgress') {
+        alreadyTerminalCount += 1;
+      }
+    }
+  }
+
+  const shouldWait =
+    Number.isFinite(waitSec) &&
+    waitSec > 0 &&
+    liveInProgress.length > 0 &&
+    !(waitMode === 'any' && alreadyTerminalCount > 0);
+
+  if (shouldWait) {
+    const clampedMs = Math.min(300, Math.max(1, waitSec)) * 1000;
+    let timer;
+    let onAbort;
+    try {
+      const doneRace =
+        waitMode === 'all'
+          ? Promise.all(liveInProgress.map((r) => r.donePromise))
+          : Promise.race(liveInProgress.map((r) => r.donePromise));
+      await Promise.race([
+        doneRace,
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, clampedMs);
+          timer.unref();
+        }),
+        new Promise((resolve) => {
+          onAbort = resolve;
+          if (signal?.aborted) resolve();
+          else signal?.addEventListener('abort', onAbort, { once: true });
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      if (onAbort) signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  const results = {};
+  const completedIds = [];
+  const failedIds = [];
+  const inProgressIds = [];
+
+  for (const sid of sessionIds) {
+    const rec = latestTurnByThread.get(sid) || null;
+    let entryPayload;
+    if (rec) {
+      entryPayload = buildTurnPayloadObject(rec, {
+        isBackgroundStart: rec.status === 'inProgress',
+        verbose,
+        sinceCursor,
+      });
+    } else {
+      const fromDisk =
+        !shouldWait && diskCache.has(sid)
+          ? diskCache.get(sid)
+          : resolveDiskTurn(sid);
+      entryPayload = fromDisk || {
+        ok: false,
+        status: 'not_found',
+        session_id: sid,
+        error: `No tracked turn found for session_id: ${sid}`,
+      };
+    }
+    results[sid] = entryPayload;
+    if (entryPayload.status === 'inProgress') {
+      inProgressIds.push(sid);
+    } else if (
+      entryPayload.status === 'completed' &&
+      entryPayload.ok !== false
+    ) {
+      completedIds.push(sid);
+    } else {
+      failedIds.push(sid);
+    }
+  }
+
+  return {
+    content: [
+      {
+        type: 'text',
+        text: redactText(
+          JSON.stringify(
+            {
+              ok: true,
+              action: 'poll',
+              wait_mode: waitMode,
+              ...(signal?.aborted ? { poll_cancelled: true } : {}),
+              completed_ids: completedIds,
+              failed_ids: failedIds,
+              in_progress_ids: inProgressIds,
+              results,
+            },
+            null,
+            2,
+          ),
+        ),
+      },
+    ],
+  };
+}
+
+async function handleCodexControl(params, { signal, clientCtx } = {}) {
   const action = typeof params?.action === 'string' ? params.action.trim() : '';
+  if (action === 'poll' && params?.session_ids !== undefined) {
+    return handleBatchPoll(params, { signal });
+  }
+
   const threadId =
     typeof params?.session_id === 'string' ? params.session_id.trim() : '';
   if (!threadId) {
-    throw new Error('`session_id` is required');
+    throw new Error(
+      action === 'poll'
+        ? '`session_id` (or `session_ids`) is required when action="poll"'
+        : '`session_id` is required',
+    );
   }
 
   const rec = latestTurnByThread.get(threadId) || null;
@@ -504,20 +1108,18 @@ async function handleCodexControl(params, { signal } = {}) {
       : params.gateway === 'default'
         ? 'default'
         : rec?.gateway || gatewayByThread.get(threadId) || 'default';
+  const verbose = params.verbose === true;
+  const sinceCursor = parseSinceCursor(params.since_cursor);
 
   if (action === 'poll') {
     if (!rec) {
-      const fromDisk = readDiskLatest(threadId);
+      const fromDisk = resolveDiskTurn(threadId);
       if (fromDisk) {
         return {
           content: [
             {
               type: 'text',
-              text: JSON.stringify(
-                { ...fromDisk, restored_from_disk: true },
-                null,
-                2,
-              ),
+              text: redactText(JSON.stringify(fromDisk, null, 2)),
             },
           ],
           isError: fromDisk.ok === false,
@@ -549,16 +1151,24 @@ async function handleCodexControl(params, { signal } = {}) {
         ]);
       } finally {
         clearTimeout(timer);
-        signal?.removeEventListener('abort', onAbort);
+        if (onAbort) signal?.removeEventListener('abort', onAbort);
       }
     }
     return formatTurnPayload(rec, {
-      pollCancelled: signal?.aborted,
+      pollCancelled: Boolean(signal?.aborted),
       isBackgroundStart: rec.status === 'inProgress',
+      verbose,
+      sinceCursor,
     });
   }
 
-  const client = await getAppServerClient(gateway);
+  const disableNestedMcp =
+    params.disable_nested_mcp === true
+      ? true
+      : params.disable_nested_mcp === false
+        ? false
+        : Boolean(rec?.disableNestedMcp);
+  const client = await getAppServerClient(gateway, { disableNestedMcp });
 
   if (action === 'steer') {
     const prompt =
@@ -577,7 +1187,11 @@ async function handleCodexControl(params, { signal } = {}) {
     const steerRes = await client.request('turn/steer', {
       threadId,
       expectedTurnId: activeTurnId,
-      input: buildUserInput(prompt, params.images, rec?.cwd || process.cwd()),
+      input: buildUserInput(
+        prompt,
+        params.images,
+        rec?.cwd || clientCtx?.defaultCwd || process.cwd(),
+      ),
     });
     if (rec) pushRecentEvent(rec, `steered: ${prompt.slice(0, 100)}`);
     return {
@@ -648,13 +1262,13 @@ async function handleCodexControl(params, { signal } = {}) {
   }
 
   if (action === 'compact') {
-    if (!isThreadLoaded(gateway, threadId)) {
+    if (!isThreadLoaded(client.clientKey, threadId)) {
       await client.request('thread/resume', {
         threadId,
         approvalPolicy: 'never',
         excludeTurns: true,
       });
-      markThreadLoaded(gateway, threadId);
+      markThreadLoaded(client.clientKey, threadId);
     }
     await client.request('thread/compact/start', { threadId });
     return {
@@ -681,8 +1295,14 @@ async function handleCodexControl(params, { signal } = {}) {
   );
 }
 
-function getCodexCliVersion() {
-  return new Promise((resolve) => {
+function getCodexCliVersion(forceRefresh = false) {
+  if (!forceRefresh && cachedCodexVersion !== undefined) {
+    return Promise.resolve(cachedCodexVersion);
+  }
+  if (!forceRefresh && codexVersionInflight) {
+    return codexVersionInflight;
+  }
+  const p = new Promise((resolve) => {
     const child = spawn(CODEX_BIN, ['--version'], {
       stdio: ['ignore', 'pipe', 'ignore'],
     });
@@ -703,47 +1323,96 @@ function getCodexCliVersion() {
       clearTimeout(timer);
       resolve(out.trim() || null);
     });
+  }).then((ver) => {
+    cachedCodexVersion = ver;
+    if (codexVersionInflight === p) codexVersionInflight = null;
+    return ver;
   });
+  codexVersionInflight = p;
+  return p;
 }
 
 async function handleCodexStatus(params = {}) {
   const forceRefresh = params?.force_refresh === true;
+  const rawDetail =
+    typeof params?.detail === 'string' ? params.detail.trim() : '';
+  const detail = ['summary', 'models', 'full'].includes(rawDetail)
+    ? rawDetail
+    : forceRefresh
+      ? 'full'
+      : 'summary';
+  const includeModels =
+    detail === 'models' || detail === 'full' || forceRefresh;
+
   const configSummary = parseDefaultCodexConfig();
   const effectiveDefaultUrl =
     process.env.CODEX_MCP_UPSTREAM_URL?.trim() ||
     configSummary?.base_url ||
     null;
 
-  const appServerModelsPromise = getAppServerClient('default')
-    .then(async (client) => {
-      const res = await client.request('model/list', { limit: 50 }, 8000);
-      const data = Array.isArray(res?.data) ? res.data : [];
-      return {
-        running: true,
-        pid: client.child?.pid ?? null,
-        user_agent: client.userAgent,
-        idle_ttl_sec: Math.floor(getIdleTtlMs() / 1000),
-        max_concurrent_turns: getMaxConcurrentTurns(),
-        models: data.map((m) => ({
-          id: m.id ?? m.model,
-          display_name: m.displayName ?? m.id,
-          is_default: Boolean(m.isDefault),
-          default_effort: m.defaultReasoningEffort ?? null,
-        })),
-      };
-    })
-    .catch((err) => ({
-      running: false,
-      error: err instanceof Error ? err.message : String(err),
-    }));
+  let codexVersion;
+  let appServerInfo;
+  let gateways;
 
-  const [codexVersion, appServerInfo, magpieInfo, defaultInfo] =
-    await Promise.all([
-      getCodexCliVersion(),
+  if (!includeModels) {
+    codexVersion = await getCodexCliVersion(false);
+    const existing =
+      appServerClients.get(getClientKey('default', false)) || null;
+    const running = existing?.isAlive() ?? false;
+    appServerInfo = {
+      running,
+      pid: running ? (existing.child?.pid ?? null) : null,
+      user_agent: existing?.userAgent ?? null,
+      idle_ttl_sec: Math.floor(getIdleTtlMs() / 1000),
+      max_concurrent_turns: getMaxConcurrentTurns(),
+    };
+    gateways = {
+      default: { base_url: effectiveDefaultUrl },
+      magpie: { base_url: MAGPIE_BASE_URL },
+    };
+  } else {
+    const appServerModelsPromise = getAppServerClient('default')
+      .then(async (client) => {
+        const res = await client.request('model/list', { limit: 50 }, 8000);
+        const data = Array.isArray(res?.data) ? res.data : [];
+        return {
+          running: true,
+          pid: client.child?.pid ?? null,
+          user_agent: client.userAgent,
+          idle_ttl_sec: Math.floor(getIdleTtlMs() / 1000),
+          max_concurrent_turns: getMaxConcurrentTurns(),
+          models: data.map((m) => ({
+            id: m.id ?? m.model,
+            display_name: m.displayName ?? m.id,
+            is_default: Boolean(m.isDefault),
+            default_effort: m.defaultReasoningEffort ?? null,
+          })),
+        };
+      })
+      .catch((err) => ({
+        running: false,
+        error: err instanceof Error ? err.message : String(err),
+      }));
+
+    const [ver, appInfo, magpieInfo, defaultInfo] = await Promise.all([
+      getCodexCliVersion(forceRefresh),
       appServerModelsPromise,
       discoverMagpieModels({ forceRefresh }),
       discoverDefaultGatewayModels(effectiveDefaultUrl, { forceRefresh }),
     ]);
+    codexVersion = ver;
+    appServerInfo = appInfo;
+    gateways = {
+      default: {
+        base_url: effectiveDefaultUrl,
+        ...defaultInfo,
+      },
+      magpie: {
+        base_url: MAGPIE_BASE_URL,
+        ...magpieInfo,
+      },
+    };
+  }
 
   const now = Date.now();
   const activeTurns = [...latestTurnByThread.values()]
@@ -753,6 +1422,7 @@ async function handleCodexStatus(params = {}) {
       return {
         session_id: t.threadId,
         turn_id: t.turnId,
+        tool: t.tool,
         cwd: t.cwd,
         gateway: t.gateway,
         model: t.model,
@@ -767,6 +1437,13 @@ async function handleCodexStatus(params = {}) {
   const status = {
     backend: 'codex-app-server',
     server_version: SERVER_VERSION,
+    detail,
+    daemon: {
+      mode: daemonRuntimeInfo.mode,
+      pid: daemonRuntimeInfo.pid,
+      socket: daemonRuntimeInfo.socket,
+      connected_clients: connectedClients.size,
+    },
     codex_bin: CODEX_BIN,
     codex_version: codexVersion,
     default_config: configSummary,
@@ -776,19 +1453,15 @@ async function handleCodexStatus(params = {}) {
       provider_key_present: Boolean(readProviderApiKey(configSummary)),
       magpie_key_present: Boolean(readMagpieApiKey()),
     },
-    gateways: {
-      default: {
-        base_url: effectiveDefaultUrl,
-        ...defaultInfo,
-      },
-      magpie: {
-        base_url: MAGPIE_BASE_URL,
-        ...magpieInfo,
-      },
-    },
+    gateways,
   };
   return {
-    content: [{ type: 'text', text: JSON.stringify(status, null, 2) }],
+    content: [
+      {
+        type: 'text',
+        text: redactText(JSON.stringify(status, null, 2)),
+      },
+    ],
   };
 }
 
@@ -801,7 +1474,8 @@ export function buildTools() {
   return [
     {
       name: 'codex_exec',
-      description: `Run a coding, debugging, refactoring, or research task via persistent native OpenAI \`codex app-server\` (zero cold-start, dynamic cwd across repos/worktrees, native harness/AGENTS.md/remote_compaction; default model=${defaultModel}, effort=${defaultEffort}). Supports sync wait or \`background: true\` (native MCP Tasks 2026-07-28 when supported, else codex_control poll). Returns \`session_id\` for multi-turn \`codex_resume\`.`,
+      description: `Run a coding, debugging, refactoring, or research task via persistent native OpenAI \`codex app-server\` (zero cold-start, dynamic cwd across repos/worktrees, native harness/AGENTS.md/remote_compaction; default model=${defaultModel}, effort=${defaultEffort}). Supports sync wait (default \`on_timeout: "detach"\`) or \`background: true\` / MCP Tasks. Returns \`session_id\` for multi-turn \`codex_resume\`.`,
+      execution: { taskSupport: 'optional' },
       inputSchema: {
         type: 'object',
         properties: {
@@ -816,7 +1490,7 @@ export function buildTools() {
           },
           model: {
             type: 'string',
-            description: `Optional model override (live default from ~/.codex/config.toml: "${defaultModel}"; call \`codex_status\` to discover available models).`,
+            description: `Optional model override (live default from ~/.codex/config.toml: "${defaultModel}"; call \`codex_status(detail="models")\` to discover available models).`,
           },
           reasoning_effort: {
             type: 'string',
@@ -838,7 +1512,7 @@ export function buildTools() {
           background: {
             type: 'boolean',
             description:
-              'When true, starts asynchronously. Returns a native MCP Task handle (io.modelcontextprotocol/tasks) when supported by the client so hosts like Claude Code auto-track and wake up on completion, or falls back to session_id + codex_control(poll).',
+              'When true, starts asynchronously. Returns a native MCP Task handle when supported by the client, or falls back to session_id + codex_control(poll).',
           },
           webhook_url: {
             type: 'string',
@@ -859,6 +1533,17 @@ export function buildTools() {
             type: 'number',
             description: `Synchronous wait timeout in seconds (default ${DEFAULT_TIMEOUT_SEC}, max ${MAX_TIMEOUT_SEC}; ignored when background=true).`,
           },
+          on_timeout: {
+            type: 'string',
+            enum: ['detach', 'interrupt'],
+            description:
+              'Behavior if synchronous timeout_sec elapses while turn is still running: "detach" (default, keeps turn running in background) or "interrupt" (sends turn/interrupt).',
+          },
+          verbose: {
+            type: 'boolean',
+            description:
+              'Include full command history and detailed arrays in the MCP response (default false for compact summaries).',
+          },
         },
         required: ['prompt'],
       },
@@ -866,7 +1551,8 @@ export function buildTools() {
     {
       name: 'codex_resume',
       description:
-        'Continue a previous native Codex thread by `session_id` on the persistent `codex app-server` (preserving full thread context and remote compaction). Supports sync or `background: true`.',
+        'Continue a previous native Codex thread by `session_id` on the persistent `codex app-server` (preserving full thread context and remote compaction). Supports sync (default `on_timeout: "detach"`) or `background: true` / MCP Tasks.',
+      execution: { taskSupport: 'optional' },
       inputSchema: {
         type: 'object',
         properties: {
@@ -898,13 +1584,21 @@ export function buildTools() {
           images: { type: 'array', items: { type: 'string' } },
           disable_nested_mcp: { type: 'boolean' },
           timeout_sec: { type: 'number' },
+          on_timeout: {
+            type: 'string',
+            enum: ['detach', 'interrupt'],
+            description:
+              'Behavior on sync timeout: "detach" (default) keeps running in background; "interrupt" stops the turn.',
+          },
+          verbose: { type: 'boolean' },
         },
         required: ['session_id', 'prompt'],
       },
     },
     {
       name: 'codex_review',
-      description: `Run a read-only native Codex code review via \`codex app-server\` \`review/start\` (live default model=${defaultModel}) against uncommitted changes, a base branch, a commit SHA, or custom instructions. Supports sync or \`background: true\`.`,
+      description: `Run a read-only native Codex code review via \`codex app-server\` \`review/start\` (live default model=${defaultModel}) against uncommitted changes, a base branch, a commit SHA, or custom instructions (can combine \`prompt\` with \`base\`, \`commit\`, or \`uncommitted: true\`). Supports sync or \`background: true\` / MCP Tasks.`,
+      execution: { taskSupport: 'optional' },
       inputSchema: {
         type: 'object',
         properties: {
@@ -915,20 +1609,23 @@ export function buildTools() {
           uncommitted: {
             type: 'boolean',
             description:
-              'Review staged, unstaged, and untracked changes (default when base/commit/prompt are omitted).',
+              'Review staged, unstaged, and untracked changes (default when base/commit/prompt are omitted; can combine with prompt).',
           },
           base: {
             type: 'string',
-            description: 'Review diff against this base branch (e.g. "main").',
+            description:
+              'Review diff against this base branch (e.g. "main"; can combine with prompt).',
           },
           commit: {
             type: 'string',
-            description: 'Review changes introduced by this commit SHA.',
+            description:
+              'Review changes introduced by this commit SHA (can combine with prompt).',
           },
           title: { type: 'string', description: 'Optional commit/review title.' },
           prompt: {
             type: 'string',
-            description: 'Optional custom review instructions / checklist.',
+            description:
+              'Optional custom review instructions / checklist (combinable with base, commit, or uncommitted: true).',
           },
           model: {
             type: 'string',
@@ -941,26 +1638,50 @@ export function buildTools() {
           gateway: { type: 'string', enum: ['default', 'magpie'] },
           background: { type: 'boolean' },
           webhook_url: { type: 'string' },
-          disable_nested_mcp: { type: 'boolean' },
+          disable_nested_mcp: {
+            type: 'boolean',
+            description:
+              'Disable nested MCP servers during read-only review (default true; pass false to enable them).',
+          },
           timeout_sec: { type: 'number' },
+          on_timeout: {
+            type: 'string',
+            enum: ['detach', 'interrupt'],
+          },
+          verbose: { type: 'boolean' },
         },
       },
     },
     {
       name: 'codex_control',
       description:
-        'Use `poll` for progress or results (including disk recovery), `steer` to guide a running turn, `interrupt` to stop it, or `compact` to compress the thread. Sending `notifications/cancelled` for a poll with `wait_sec` ends only the wait (`poll_cancelled: true`). The turn keeps running for `steer` or another `poll`.',
+        'Use `poll` for compact progress or results (supports single `session_id` or batch `session_ids` with `wait_mode: "any" | "all"`, disk recovery with orphan detection, and incremental `since_cursor`; recommend `wait_sec: 180`), `steer` to guide a running turn, `interrupt` to stop it, or `compact` to compress the thread. Sending `notifications/cancelled` for a poll with `wait_sec` ends only the wait (`poll_cancelled: true`).',
       inputSchema: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
             enum: ['poll', 'steer', 'interrupt', 'compact'],
-            description: 'Lifecycle action to perform on `session_id`.',
+            description: 'Lifecycle action to perform.',
           },
           session_id: {
             type: 'string',
-            description: 'Thread ID returned by codex_exec / codex_review.',
+            description:
+              'Thread ID returned by codex_exec / codex_review (required unless action="poll" with session_ids).',
+          },
+          session_ids: {
+            type: 'array',
+            items: { type: 'string' },
+            minItems: 1,
+            maxItems: MAX_BATCH_POLL_SESSIONS,
+            description:
+              'Batch poll 1–16 session IDs in a single call when action="poll".',
+          },
+          wait_mode: {
+            type: 'string',
+            enum: ['any', 'all'],
+            description:
+              'Batch poll wait mode when session_ids and wait_sec are provided: "any" (default, returns as soon as any session finishes or is already terminal) or "all".',
           },
           turn_id: {
             type: 'string',
@@ -973,25 +1694,41 @@ export function buildTools() {
           wait_sec: {
             type: 'number',
             description:
-              'Optional long-poll wait in seconds (1–300) when action="poll" and turn is still inProgress.',
+              'Long-poll wait in seconds (1–300; recommend 180) when action="poll" and turn(s) are still inProgress.',
+          },
+          since_cursor: {
+            type: 'number',
+            description:
+              'Optional `events_cursor` from a previous poll; returns only newer events (`seq > since_cursor`).',
+          },
+          verbose: {
+            type: 'boolean',
+            description:
+              'Include full command history and file_changes arrays during poll/completion (default false).',
           },
           images: { type: 'array', items: { type: 'string' } },
           gateway: { type: 'string', enum: ['default', 'magpie'] },
         },
-        required: ['action', 'session_id'],
+        required: ['action'],
       },
     },
     {
       name: 'codex_status',
       description:
-        'Inspect Codex CLI version, app-server state, config defaults and model catalogs. Recover ongoing turns after interruptions or context compaction via `active_turns` (session_id, turn_id, cwd, gateway, model, reasoning_effort, started_at, elapsed_sec, recent_events).',
+        'Inspect Codex CLI version, daemon/app-server state, config defaults, active_turns recovery list, and (with detail="models"|"full") model catalogs. Defaults to lightweight detail="summary" without cold-spawning app-server.',
       inputSchema: {
         type: 'object',
         properties: {
+          detail: {
+            type: 'string',
+            enum: ['summary', 'models', 'full'],
+            description:
+              'Detail level: "summary" (default, fast, no cold-spawn), "models" or "full" (includes gateway and app-server model lists).',
+          },
           force_refresh: {
             type: 'boolean',
             description:
-              'Bypass the TTL catalog cache and force a fresh fetch from gateways.',
+              'Bypass the TTL catalog cache and force a fresh fetch from gateways (implies full detail).',
           },
         },
       },
@@ -1010,10 +1747,13 @@ function startConfigFileWatcher() {
       const next = getConfigFingerprint();
       if (next !== lastNotifiedConfigFingerprint) {
         lastNotifiedConfigFingerprint = next;
-        sendMessage({
+        const msg = {
           jsonrpc: '2.0',
           method: 'notifications/tools/list_changed',
-        });
+        };
+        for (const client of connectedClients) {
+          client.send(msg);
+        }
       }
     });
     configWatcher.on('error', () => {});
@@ -1023,117 +1763,249 @@ function startConfigFileWatcher() {
   }
 }
 
-async function handleRequest(req) {
-  const { id, method, params } = req;
-  if (id === undefined || id === null) {
-    if (method === 'notifications/cancelled') {
-      const requestId = params?.requestId;
-      const controller = pendingRequestCancels.get(requestId);
-      if (controller) {
-        pendingRequestCancels.delete(requestId);
-        controller.abort();
-      }
+// ─── Per-Client Multiplexed MCP Connection ────────────────────────────
+
+export function createMcpConnection({
+  send,
+  onClose,
+  defaultCwd = process.cwd(),
+} = {}) {
+  const clientId = nextClientSeq++;
+  let closed = false;
+  /** @type {Map<string | number, AbortController>} */
+  const pendingRequestCancels = new Map();
+
+  const safeSend = (msg) => {
+    if (closed || typeof send !== 'function') return;
+    try {
+      send(msg);
+    } catch {
+      // client transport already closed
     }
-    return;
-  }
-  try {
-    switch (method) {
-      case 'initialize': {
-        const clientVersion =
-          typeof params?.protocolVersion === 'string'
-            ? params.protocolVersion
-            : '2024-11-05';
-        clientNegotiatedTasksExtension =
-          params?.capabilities?.extensions?.[MCP_TASK_EXTENSION_ID] !==
-          undefined;
-        startConfigFileWatcher();
-        sendResult(id, {
-          protocolVersion: clientVersion,
-          capabilities: {
-            tools: { listChanged: true },
-            extensions: {
-              [MCP_TASK_EXTENSION_ID]: {},
-            },
-          },
-          serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
-        });
-        return;
+  };
+
+  const sendResult = (id, result) => {
+    safeSend({ jsonrpc: '2.0', id, result });
+  };
+
+  const sendError = (id, code, message) => {
+    safeSend({ jsonrpc: '2.0', id, error: { code, message } });
+  };
+
+  const clientCtx = {
+    id: clientId,
+    defaultCwd: defaultCwd ? path.resolve(String(defaultCwd)) : process.cwd(),
+    clientNegotiatedTasksExtension: false,
+    pendingRequestCancels,
+    send: safeSend,
+    emitProgress(progressToken, progress, message) {
+      safeSend({
+        jsonrpc: '2.0',
+        method: 'notifications/progress',
+        params: { progressToken, progress, message },
+      });
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      connectedClients.delete(clientCtx);
+      for (const controller of pendingRequestCancels.values()) {
+        try {
+          controller.abort();
+        } catch {
+          // ignore
+        }
       }
-      case 'ping':
-        sendResult(id, {});
-        return;
-      case 'tools/list':
-        sendResult(id, { tools: buildTools() });
-        return;
-      case 'tasks/get':
-        sendResult(id, handleTasksGet(params));
-        return;
-      case 'tasks/cancel':
-        sendResult(id, await handleTasksCancel(params));
-        return;
-      case 'tools/call': {
-        const name = params?.name;
-        const args = params?.arguments ?? {};
-        const meta = params?._meta ?? {};
-        if (name === 'codex_exec') {
-          sendResult(id, await handleCodexExec(args, meta));
-        } else if (name === 'codex_resume') {
-          sendResult(id, await handleCodexResume(args, meta));
-        } else if (name === 'codex_review') {
-          sendResult(id, await handleCodexReview(args, meta));
-        } else if (name === 'codex_control') {
-          const controller =
-            typeof args.action === 'string' &&
-            args.action.trim() === 'poll' &&
-            Number(args.wait_sec) > 0
-              ? new AbortController()
-              : null;
-          if (controller) pendingRequestCancels.set(id, controller);
-          try {
-            const result = await handleCodexControl(args, {
-              signal: controller?.signal,
-            });
-            sendResult(id, result);
-          } finally {
-            if (controller && pendingRequestCancels.get(id) === controller) {
-              pendingRequestCancels.delete(id);
-            }
+      pendingRequestCancels.clear();
+      try {
+        onClose?.();
+      } catch {
+        // ignore
+      }
+    },
+    isClosed() {
+      return closed;
+    },
+    async handleMessage(req) {
+      if (closed || !req || typeof req !== 'object') return;
+      const { id, method, params } = req;
+      if (id === undefined || id === null) {
+        if (method === 'codex-mcp/clientHello') {
+          if (typeof params?.cwd === 'string' && params.cwd.trim()) {
+            clientCtx.defaultCwd = path.resolve(params.cwd.trim());
           }
-        } else if (name === 'codex_status') {
-          sendResult(id, await handleCodexStatus(args));
-        } else {
-          sendError(id, -32601, `Unknown tool: ${String(name)}`);
+          return;
+        }
+        if (method === 'notifications/cancelled') {
+          const requestId = params?.requestId;
+          const controller = pendingRequestCancels.get(requestId);
+          if (controller) {
+            pendingRequestCancels.delete(requestId);
+            controller.abort();
+          }
         }
         return;
       }
-      default:
-        sendError(id, -32601, `Method not found: ${String(method)}`);
-    }
-  } catch (err) {
-    const message = redactText(err instanceof Error ? err.message : String(err));
-    if (method === 'tools/call') {
-      sendResult(id, {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify({ ok: false, error: message }),
-          },
-        ],
-        isError: true,
-      });
-    } else {
-      sendError(id, -32603, message);
-    }
-  }
+
+      try {
+        switch (method) {
+          case 'initialize': {
+            const clientVersion =
+              typeof params?.protocolVersion === 'string'
+                ? params.protocolVersion
+                : '2024-11-05';
+            clientCtx.clientNegotiatedTasksExtension =
+              params?.capabilities?.extensions?.[MCP_TASK_EXTENSION_ID] !==
+              undefined;
+            startConfigFileWatcher();
+            sendResult(id, {
+              protocolVersion: clientVersion,
+              capabilities: {
+                tools: { listChanged: true },
+                tasks: {
+                  list: {},
+                  cancel: {},
+                  requests: {
+                    tools: {
+                      call: {},
+                    },
+                  },
+                },
+                extensions: {
+                  [MCP_TASK_EXTENSION_ID]: {},
+                },
+              },
+              serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
+            });
+            return;
+          }
+          case 'ping':
+            sendResult(id, {});
+            return;
+          case 'tools/list':
+            sendResult(id, { tools: buildTools() });
+            return;
+          case 'tasks/get':
+            sendResult(id, handleTasksGet(params));
+            return;
+          case 'tasks/list':
+            sendResult(id, handleTasksList());
+            return;
+          case 'tasks/result': {
+            const controller = new AbortController();
+            pendingRequestCancels.set(id, controller);
+            try {
+              const result = await handleTasksResult(params, {
+                signal: controller.signal,
+              });
+              if (!controller.signal.aborted && result !== null) {
+                sendResult(id, result);
+              }
+            } finally {
+              if (pendingRequestCancels.get(id) === controller) {
+                pendingRequestCancels.delete(id);
+              }
+            }
+            return;
+          }
+          case 'tasks/cancel':
+            sendResult(id, await handleTasksCancel(params));
+            return;
+          case 'tools/call': {
+            const name = params?.name;
+            const args = params?.arguments ?? {};
+            const meta = params?._meta ?? {};
+            const taskAugmentation = params?.task ?? null;
+            if (name === 'codex_exec') {
+              sendResult(
+                id,
+                await handleCodexExec(args, meta, clientCtx, taskAugmentation),
+              );
+            } else if (name === 'codex_resume') {
+              sendResult(
+                id,
+                await handleCodexResume(args, meta, clientCtx, taskAugmentation),
+              );
+            } else if (name === 'codex_review') {
+              sendResult(
+                id,
+                await handleCodexReview(args, meta, clientCtx, taskAugmentation),
+              );
+            } else if (name === 'codex_control') {
+              const controller =
+                typeof args.action === 'string' &&
+                args.action.trim() === 'poll' &&
+                Number(args.wait_sec) > 0
+                  ? new AbortController()
+                  : null;
+              if (controller) pendingRequestCancels.set(id, controller);
+              try {
+                const result = await handleCodexControl(args, {
+                  signal: controller?.signal,
+                  clientCtx,
+                });
+                sendResult(id, result);
+              } finally {
+                if (
+                  controller &&
+                  pendingRequestCancels.get(id) === controller
+                ) {
+                  pendingRequestCancels.delete(id);
+                }
+              }
+            } else if (name === 'codex_status') {
+              sendResult(id, await handleCodexStatus(args));
+            } else {
+              sendError(id, -32601, `Unknown tool: ${String(name)}`);
+            }
+            return;
+          }
+          default:
+            sendError(id, -32601, `Method not found: ${String(method)}`);
+        }
+      } catch (err) {
+        const message = redactText(
+          err instanceof Error ? err.message : String(err),
+        );
+        if (method === 'tools/call') {
+          sendResult(id, {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({ ok: false, error: message }),
+              },
+            ],
+            isError: true,
+          });
+        } else {
+          const code = err instanceof JsonRpcError ? err.code : -32603;
+          sendError(id, code, message);
+        }
+      }
+    },
+  };
+
+  connectedClients.add(clientCtx);
+  return clientCtx;
 }
 
-export function startCodexMcpServer() {
-  const rl = readline.createInterface({
-    input: process.stdin,
-    crlfDelay: Infinity,
+export function startCodexMcpServer({
+  initialLines = [],
+  existingRl = null,
+} = {}) {
+  setDaemonRuntimeInfo({
+    mode: 'standalone',
+    pid: process.pid,
+    socket: null,
   });
 
-  rl.on('line', (line) => {
+  const conn = createMcpConnection({
+    send: (msg) => {
+      process.stdout.write(`${JSON.stringify(msg)}\n`);
+    },
+  });
+
+  const dispatchLine = (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
     let parsed;
@@ -1142,26 +2014,36 @@ export function startCodexMcpServer() {
     } catch {
       return;
     }
-    void handleRequest(parsed);
-  });
+    void conn.handleMessage(parsed);
+  };
 
+  const rl =
+    existingRl ||
+    readline.createInterface({
+      input: process.stdin,
+      crlfDelay: Infinity,
+    });
+
+  rl.on('line', dispatchLine);
+
+  for (const line of initialLines) {
+    dispatchLine(line);
+  }
+
+  let cleanedUp = false;
   const cleanup = () => {
-    if (configWatcher) {
-      try {
-        configWatcher.close();
-      } catch {
-        // ignore
-      }
-      configWatcher = null;
-    }
-    closeAllAppServers();
-    closeAllZstdRelays();
+    if (cleanedUp) return;
+    cleanedUp = true;
+    conn.close();
+    shutdownServer('mcp_server_shutdown');
     process.exit(0);
   };
+  process.stdout.on('error', cleanup);
   process.on('SIGTERM', cleanup);
   process.on('SIGINT', cleanup);
+  rl.on('error', cleanup);
   rl.on('close', cleanup);
 }
 
 // Re-export for programmatic consumers/tests
-export { appServerClients };
+export { appServerClients, countActiveTurns };

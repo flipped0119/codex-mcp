@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const SERVER_NAME = 'codex-mcp';
-export const SERVER_VERSION = '2.2.0';
+export const SERVER_VERSION = '2.3.0';
 export const DEFAULT_TIMEOUT_SEC = 300;
 export const MAX_TIMEOUT_SEC = 1800;
 export const MAX_OUTPUT_CHARS = 60_000;
@@ -258,8 +258,9 @@ function extractHostname(rawUrl) {
   }
 }
 
-export function validateDirectory(rawCwd) {
-  const target = rawCwd ? path.resolve(String(rawCwd)) : process.cwd();
+export function validateDirectory(rawCwd, defaultCwd = process.cwd()) {
+  const base = defaultCwd ? path.resolve(String(defaultCwd)) : process.cwd();
+  const target = rawCwd ? path.resolve(base, String(rawCwd)) : base;
   let st;
   try {
     st = fs.statSync(target);
@@ -289,6 +290,16 @@ export function getIdleTtlMs() {
     return Math.trunc(parsed) * 1000;
   }
   return 30 * 60 * 1000; // default 30 minutes idle auto-reclaim
+}
+
+export function getDaemonIdleTtlMs() {
+  const raw = process.env.CODEX_MCP_DAEMON_IDLE_TTL_SEC?.trim();
+  if (raw === '0') return 0;
+  const parsed = Number(raw);
+  if (Number.isFinite(parsed) && parsed >= 1) {
+    return Math.trunc(parsed) * 1000;
+  }
+  return 3600 * 1000; // default 60 minutes daemon idle auto-exit
 }
 
 export function getMaxConcurrentTurns() {
