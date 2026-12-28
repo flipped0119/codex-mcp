@@ -383,6 +383,15 @@ func (r *TurnRecord) SetTaskID(taskID string) {
 	r.mu.Unlock()
 }
 
+// NextProgressSeq atomically increments and returns the monotonic progress sequence.
+func (r *TurnRecord) NextProgressSeq() int {
+	r.mu.Lock()
+	r.ProgressSeq++
+	seq := r.ProgressSeq
+	r.mu.Unlock()
+	return seq
+}
+
 // ClearProgress detaches progress emission callbacks when synchronous wait ends.
 func (r *TurnRecord) ClearProgress() {
 	r.mu.Lock()

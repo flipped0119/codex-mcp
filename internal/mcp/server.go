@@ -40,9 +40,32 @@ const (
 )
 
 var (
-	clampTimeoutFn       = config.ClampTimeout
-	expectedActiveTurnRe = regexp.MustCompile("(?i)expected\\s+active\\s+turn\\s+id\\s+[\"'`]?([^\\s\"'`,;.)]+)[\"'`]?\\s*,?\\s*but\\s+found\\s+[\"'`]?([^\\s\"'`,;.)]+)[\"'`]?")
+	clampTimeoutFn        = config.ClampTimeout
+	pollHeartbeatInterval = 15 * time.Second
+	pollHeartbeatMu       sync.RWMutex
+	expectedActiveTurnRe  = regexp.MustCompile("(?i)expected\\s+active\\s+turn\\s+id\\s+[\"'`]?([^\\s\"'`,;.)]+)[\"'`]?\\s*,?\\s*but\\s+found\\s+[\"'`]?([^\\s\"'`,;.)]+)[\"'`]?")
 )
+
+// SetPollHeartbeatInterval overrides the periodic SSE keepalive/progress
+// heartbeat interval used during long waits (intended for tests; <=0 disables).
+func SetPollHeartbeatInterval(d time.Duration) func() {
+	pollHeartbeatMu.Lock()
+	prev := pollHeartbeatInterval
+	pollHeartbeatInterval = d
+	pollHeartbeatMu.Unlock()
+	return func() {
+		pollHeartbeatMu.Lock()
+		pollHeartbeatInterval = prev
+		pollHeartbeatMu.Unlock()
+	}
+}
+
+func getPollHeartbeatInterval() time.Duration {
+	pollHeartbeatMu.RLock()
+	d := pollHeartbeatInterval
+	pollHeartbeatMu.RUnlock()
+	return d
+}
 
 // DaemonRuntimeInfo holds runtime daemon metadata surfaced in codex_status.
 type DaemonRuntimeInfo struct {
@@ -754,8 +777,91 @@ func interruptTurnWithRetry(ctx context.Context, client *appserver.Client, rec *
 
 // ─── Sync Wait, Task Wait & Disk Recovery ───────────────────────────────────
 
-func waitForTurnOrTimeout(ctx context.Context, client *appserver.Client, rec *appserver.TurnRecord, timeout time.Duration, onTimeout string) (timedOut, detached bool) {
+func (s *Server) startWaitHeartbeat(ctx context.Context, req mcpgolib.CallToolRequest, seqFn func() int, statusFn func() string) func() {
+	interval := getPollHeartbeatInterval()
+	if interval <= 0 {
+		return func() {}
+	}
+	var progressToken any
+	if req.Params.Meta != nil && req.Params.Meta.ProgressToken != nil {
+		progressToken = req.Params.Meta.ProgressToken
+	}
+
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		localSeq := 0
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				var seq int
+				if seqFn != nil {
+					seq = seqFn()
+				} else {
+					localSeq++
+					seq = localSeq
+				}
+				msg := "codex working"
+				if statusFn != nil {
+					if m := strings.TrimSpace(statusFn()); m != "" {
+						msg = config.RedactText(m)
+					}
+				}
+				if progressToken != nil {
+					_ = s.mcpServer.SendNotificationToClient(ctx, string(mcpgolib.MethodNotificationProgress), map[string]any{
+						"progressToken": progressToken,
+						"progress":      seq,
+						"message":       msg,
+					})
+				} else {
+					_ = s.mcpServer.SendNotificationToClient(ctx, "notifications/message", map[string]any{
+						"level":  "debug",
+						"logger": config.ServerName,
+						"data":   msg,
+					})
+				}
+			}
+		}
+	}()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(stopCh)
+			<-doneCh
+		})
+	}
+}
+
+func formatTurnHeartbeat(rec *appserver.TurnRecord) string {
+	if rec == nil {
+		return "codex working"
+	}
+	payload := appserver.BuildTurnPayloadObject(rec, appserver.TurnPayloadOptions{IsPoll: true})
+	phase, _ := payload["phase"].(string)
+	if phase == "" {
+		phase = "working"
+	}
+	idleSec, _ := payload["idle_sec"].(float64)
+	cmdsTotal, _ := payload["commands_total"].(int)
+	ansChars, _ := payload["answer_chars"].(int)
+	if ansChars > 0 {
+		return fmt.Sprintf("codex %s (idle %.0fs, cmds %d, answer %d chars)", phase, idleSec, cmdsTotal, ansChars)
+	}
+	return fmt.Sprintf("codex %s (idle %.0fs, cmds %d)", phase, idleSec, cmdsTotal)
+}
+
+func (s *Server) waitForTurnOrTimeout(ctx context.Context, req mcpgolib.CallToolRequest, client *appserver.Client, rec *appserver.TurnRecord, timeout time.Duration, onTimeout string) (timedOut, detached bool) {
 	defer rec.ClearProgress()
+	stopHB := s.startWaitHeartbeat(ctx, req, rec.NextProgressSeq, func() string { return formatTurnHeartbeat(rec) })
+	defer stopHB()
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -1075,7 +1181,7 @@ func (s *Server) handleCodexExec(ctx context.Context, req mcpgolib.CallToolReque
 	if background {
 		return formatTurnToolResultWithBudget(rec, appserver.TurnPayloadOptions{IsBackgroundStart: true}, roundBudget), nil
 	}
-	timedOut, detached := waitForTurnOrTimeout(ctx, client, rec, timeout, onTimeout)
+	timedOut, detached := s.waitForTurnOrTimeout(ctx, req, client, rec, timeout, onTimeout)
 	return formatTurnToolResultWithBudget(rec, appserver.TurnPayloadOptions{
 		TimedOut:          timedOut,
 		DetachedOnTimeout: detached,
@@ -1296,7 +1402,7 @@ func (s *Server) handleCodexResume(ctx context.Context, req mcpgolib.CallToolReq
 	if background {
 		return formatTurnToolResultWithBudget(rec, appserver.TurnPayloadOptions{IsBackgroundStart: true}, roundBudget), nil
 	}
-	timedOut, detached := waitForTurnOrTimeout(ctx, client, rec, timeout, onTimeout)
+	timedOut, detached := s.waitForTurnOrTimeout(ctx, req, client, rec, timeout, onTimeout)
 	return formatTurnToolResultWithBudget(rec, appserver.TurnPayloadOptions{
 		TimedOut:          timedOut,
 		DetachedOnTimeout: detached,
@@ -1536,7 +1642,7 @@ func (s *Server) handleCodexReview(ctx context.Context, req mcpgolib.CallToolReq
 	if background {
 		return formatTurnToolResultWithBudget(rec, appserver.TurnPayloadOptions{IsBackgroundStart: true}, roundBudget), nil
 	}
-	timedOut, detached := waitForTurnOrTimeout(ctx, client, rec, timeout, onTimeout)
+	timedOut, detached := s.waitForTurnOrTimeout(ctx, req, client, rec, timeout, onTimeout)
 	return formatTurnToolResultWithBudget(rec, appserver.TurnPayloadOptions{
 		TimedOut:          timedOut,
 		DetachedOnTimeout: detached,
@@ -1546,7 +1652,7 @@ func (s *Server) handleCodexReview(ctx context.Context, req mcpgolib.CallToolReq
 
 // ─── codex_control (poll, batch poll, steer, interrupt, compact) ────────────
 
-func (s *Server) handleBatchPoll(ctx context.Context, args map[string]any) (*mcpgolib.CallToolResult, error) {
+func (s *Server) handleBatchPoll(ctx context.Context, req mcpgolib.CallToolRequest, args map[string]any) (*mcpgolib.CallToolResult, error) {
 	rawList, ok := args["session_ids"].([]any)
 	if !ok || len(rawList) == 0 {
 		return toolErrorResult(errors.New("`session_ids` must be a non-empty array of 1 to 16 session IDs"))
@@ -1616,6 +1722,15 @@ func (s *Server) handleBatchPoll(ctx context.Context, args map[string]any) (*mcp
 			clampedSec = 300
 		}
 		waitCtx, cancel := context.WithTimeout(ctx, time.Duration(clampedSec*float64(time.Second)))
+		stopHB := s.startWaitHeartbeat(waitCtx, req, nil, func() string {
+			running := 0
+			for _, r := range liveInProgress {
+				if r.GetStatus() == "inProgress" {
+					running++
+				}
+			}
+			return fmt.Sprintf("codex batch poll: %d/%d inProgress", running, len(sessionIDs))
+		})
 		if waitMode == "all" {
 			for _, rec := range liveInProgress {
 				select {
@@ -1650,6 +1765,7 @@ func (s *Server) handleBatchPoll(ctx context.Context, args map[string]any) (*mcp
 			cancel()
 			wg.Wait()
 		}
+		stopHB()
 		cancel()
 	}
 
@@ -1724,7 +1840,7 @@ func (s *Server) handleCodexControl(ctx context.Context, req mcpgolib.CallToolRe
 	action := argString(args, "action")
 	if action == "poll" {
 		if _, hasList := args["session_ids"]; hasList {
-			return s.handleBatchPoll(ctx, args)
+			return s.handleBatchPoll(ctx, req, args)
 		}
 	}
 
@@ -1766,6 +1882,7 @@ func (s *Server) handleCodexControl(ctx context.Context, req mcpgolib.CallToolRe
 			if clamped > 300 {
 				clamped = 300
 			}
+			stopHB := s.startWaitHeartbeat(ctx, req, nil, func() string { return formatTurnHeartbeat(rec) })
 			timer := time.NewTimer(time.Duration(clamped * float64(time.Second)))
 			select {
 			case <-rec.DoneCh:
@@ -1773,6 +1890,7 @@ func (s *Server) handleCodexControl(ctx context.Context, req mcpgolib.CallToolRe
 			case <-ctx.Done():
 			}
 			timer.Stop()
+			stopHB()
 		}
 		return formatTurnToolResult(rec, appserver.TurnPayloadOptions{
 			IsPoll:        true,

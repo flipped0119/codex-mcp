@@ -718,9 +718,15 @@ func TestStreamableHTTPMCP(t *testing.T) {
 		t.Fatalf("expected turn to stay inProgress after HTTP poll abort, got: %s", checkText)
 	}
 
-	// Release turn and poll to completion.
-	_ = os.WriteFile(waitFile, []byte("go\n"), 0o600)
-	finResp, err := postRaw(context.Background(), bearerToken, sessionID, "application/json", map[string]any{
+	// 7b. Long-poll over POST /mcp upgrades to SSE and emits periodic heartbeats
+	// (preventing 60s HTTP client timeouts when wait_sec > 60).
+	restoreHB := mcp.SetPollHeartbeatInterval(60 * time.Millisecond)
+	defer restoreHB()
+	go func() {
+		time.Sleep(190 * time.Millisecond)
+		_ = os.WriteFile(waitFile, []byte("go\n"), 0o600)
+	}()
+	finResp, err := postRaw(context.Background(), bearerToken, sessionID, "text/event-stream, application/json", map[string]any{
 		"jsonrpc": "2.0",
 		"id":      7,
 		"method":  "tools/call",
@@ -731,16 +737,31 @@ func TestStreamableHTTPMCP(t *testing.T) {
 				"session_id": slowSID,
 				"wait_sec":   5,
 			},
+			"_meta": map[string]any{
+				"progressToken": "poll-hb-tok",
+			},
 		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	finRPC := decodeMCPResponse(finResp)
-	finText := finRPC["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
-	if !strings.Contains(finText, `"status": "completed"`) {
-		t.Fatalf("expected turn to complete cleanly, got: %s", finText)
+	if !strings.Contains(finResp.Header.Get("Content-Type"), "text/event-stream") {
+		finResp.Body.Close()
+		t.Fatalf("expected long poll to upgrade to text/event-stream via heartbeat, got Content-Type=%q", finResp.Header.Get("Content-Type"))
 	}
+	finRawBytes, err := io.ReadAll(finResp.Body)
+	finResp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	finSSE := string(finRawBytes)
+	if !strings.Contains(finSSE, "notifications/progress") || !strings.Contains(finSSE, "poll-hb-tok") {
+		t.Fatalf("expected notifications/progress heartbeat in long-poll SSE stream, got:\n%s", finSSE)
+	}
+	if !strings.Contains(finSSE, `\"status\": \"completed\"`) && !strings.Contains(finSSE, `"status": "completed"`) {
+		t.Fatalf("expected turn to complete cleanly in SSE stream, got:\n%s", finSSE)
+	}
+	restoreHB()
 
 	// 8. GET /mcp SSE receives notifications/tools/list_changed when config.toml changes.
 	getCtx, getCancel := context.WithCancel(context.Background())

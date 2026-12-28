@@ -19,11 +19,24 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-const zstdMinBytes = 4096
+const (
+	zstdMinBytes    = 4096
+	zstdWindowBytes = 1 << 20 // 1 MiB window: ~1/8 encoder memory vs 8 MiB default with near-identical JSON ratio
+)
+
+func newZstdEncoder() (*zstd.Encoder, error) {
+	return zstd.NewWriter(
+		nil,
+		zstd.WithEncoderLevel(zstd.SpeedDefault),
+		zstd.WithEncoderConcurrency(1),
+		zstd.WithWindowSize(zstdWindowBytes),
+		zstd.WithLowerEncoderMem(true),
+	)
+}
 
 var encoderPool = sync.Pool{
 	New: func() any {
-		enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
+		enc, err := newZstdEncoder()
 		if err != nil {
 			return nil
 		}
@@ -48,13 +61,17 @@ func compressZstd(raw []byte) ([]byte, error) {
 	enc, ok := v.(*zstd.Encoder)
 	if !ok || enc == nil {
 		var err error
-		enc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
+		enc, err = newZstdEncoder()
 		if err != nil {
 			return nil, err
 		}
 	}
 	defer encoderPool.Put(enc)
-	return enc.EncodeAll(raw, make([]byte, 0, len(raw)/2)), nil
+	initCap := len(raw) / 4
+	if initCap < 512 {
+		initCap = 512
+	}
+	return enc.EncodeAll(raw, make([]byte, 0, initCap)), nil
 }
 
 // EnsureZstdRelayForBaseURL returns a loopback relay base URL forwarding to upstreamBaseURL
