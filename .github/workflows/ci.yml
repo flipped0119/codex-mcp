@@ -9,13 +9,16 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        node-version: [22, 24]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-go@v5
         with:
-          node-version: ${{ matrix.node-version }}
-      - name: Run unit & protocol tests
-        run: npm test
+          go-version-file: go.mod
+          check-latest: true
+          cache: true
+      - name: Vet
+        run: go vet ./...
+      - name: Run unit & integration tests with race detector
+        run: go test -count=1 -race -v ./...
+      - name: Build binary
+        run: go build -trimpath ./cmd/codex-mcp

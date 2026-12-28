@@ -1,4 +1,7 @@
-node_modules/
+/codex-mcp
+/bin/
+*.test
+coverage.out
 .DS_Store
 *.log
 *.tmp
