@@ -173,6 +173,10 @@ Enable with `systemctl --user enable --now codex-mcp.service`.
 | `CODEX_MCP_MAX_CONCURRENT_TURNS` | `16` | Maximum simultaneous in-flight Codex turns (`1`–`64`) |
 | `CODEX_MCP_REVIEW_RESERVED_SLOTS` | `4` | Slots reserved exclusively for `codex_review` fast-lane (`0` to `max-1`) |
 | `CODEX_MCP_QUEUE_WAIT_SEC` | `30` | Default seconds to wait in queue when concurrency slots are full (`0`–`120`; `0` fails fast) |
+| `CODEX_MCP_MAX_REVIEW_ROUNDS_PER_CWD` | `4` | Max `codex_review` rounds per `cwd` within the rolling window (`0` disables; stops runaway review-fix loops) |
+| `CODEX_MCP_MAX_EXEC_ROUNDS_PER_CWD` | `8` | Max `codex_exec` starts per `cwd` within the rolling window (`0` disables) |
+| `CODEX_MCP_MAX_TURNS_PER_THREAD` | `8` | Max total turns (`codex_exec` + `codex_resume`) per Codex thread/session ID (`0` disables; survives daemon restart) |
+| `CODEX_MCP_ROUND_WINDOW_SEC` | `3600` | Rolling window in seconds for per-`cwd` review/exec round limits (`60`–`86400`) |
 | `CODEX_MCP_BIN` | auto-detected `codex` | Explicit path to the `codex` binary |
 | `CODEX_MCP_CONFIG_FILE` | `~/.codex/config.toml` | Codex config path (watched for hot-reload and `tools/list_changed`) |
 | `CODEX_MCP_API_KEY_FILE` | unset | Path to a `0600` file containing the API key for the active `config.toml` provider's `env_key` |

@@ -279,6 +279,7 @@ func (h *HTTPTransport) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		"queued_turns":      stats.Queued,
 		"max_concurrent":    stats.MaxConcurrent,
 		"review_reserved":   stats.ReviewReserved,
+		"round_limits":      h.mcpServer.RoundLimits(),
 		"connected_clients": h.mcpServer.ConnectedClientCount(),
 	})
 }

@@ -108,10 +108,14 @@ func ComputeDaemonProfileHash(getenv func(string) string) string {
 		DisableZstdRelay    string `json:"disableZstdRelay"`
 		MagpieURL           string `json:"magpieUrl"`
 		MagpieSettings      string `json:"magpieSettings"`
-		MaxConcurrentTurns  string `json:"maxConcurrentTurns"`
-		ReviewReservedSlots string `json:"reviewReservedSlots"`
-		QueueWaitSec        string `json:"queueWaitSec"`
-		WebhookAllowHosts   string `json:"webhookAllowHosts"`
+		MaxConcurrentTurns      string `json:"maxConcurrentTurns"`
+		ReviewReservedSlots     string `json:"reviewReservedSlots"`
+		QueueWaitSec            string `json:"queueWaitSec"`
+		MaxReviewRoundsPerCWD   string `json:"maxReviewRoundsPerCwd"`
+		MaxExecRoundsPerCWD     string `json:"maxExecRoundsPerCwd"`
+		MaxTurnsPerThread       string `json:"maxTurnsPerThread"`
+		RoundWindowSec          string `json:"roundWindowSec"`
+		WebhookAllowHosts       string `json:"webhookAllowHosts"`
 		WebhookSecretFile   string `json:"webhookSecretFile"`
 		WebhookSecretHash   string `json:"webhookSecretHash"`
 		DefaultWebhookURL   string `json:"defaultWebhookUrl"`
@@ -131,10 +135,14 @@ func ComputeDaemonProfileHash(getenv func(string) string) string {
 		DisableZstdRelay:    strings.TrimSpace(getenv("CODEX_MCP_DISABLE_ZSTD_RELAY")),
 		MagpieURL:           strings.TrimSpace(getenv("CODEX_MCP_MAGPIE_URL")),
 		MagpieSettings:      strings.TrimSpace(getenv("CODEX_MCP_MAGPIE_SETTINGS")),
-		MaxConcurrentTurns:  strings.TrimSpace(getenv("CODEX_MCP_MAX_CONCURRENT_TURNS")),
-		ReviewReservedSlots: strings.TrimSpace(getenv("CODEX_MCP_REVIEW_RESERVED_SLOTS")),
-		QueueWaitSec:        strings.TrimSpace(getenv("CODEX_MCP_QUEUE_WAIT_SEC")),
-		WebhookAllowHosts:   strings.TrimSpace(getenv("CODEX_MCP_WEBHOOK_ALLOW_HOSTS")),
+		MaxConcurrentTurns:      strings.TrimSpace(getenv("CODEX_MCP_MAX_CONCURRENT_TURNS")),
+		ReviewReservedSlots:     strings.TrimSpace(getenv("CODEX_MCP_REVIEW_RESERVED_SLOTS")),
+		QueueWaitSec:            strings.TrimSpace(getenv("CODEX_MCP_QUEUE_WAIT_SEC")),
+		MaxReviewRoundsPerCWD:   strings.TrimSpace(getenv("CODEX_MCP_MAX_REVIEW_ROUNDS_PER_CWD")),
+		MaxExecRoundsPerCWD:     strings.TrimSpace(getenv("CODEX_MCP_MAX_EXEC_ROUNDS_PER_CWD")),
+		MaxTurnsPerThread:       strings.TrimSpace(getenv("CODEX_MCP_MAX_TURNS_PER_THREAD")),
+		RoundWindowSec:          strings.TrimSpace(getenv("CODEX_MCP_ROUND_WINDOW_SEC")),
+		WebhookAllowHosts:       strings.TrimSpace(getenv("CODEX_MCP_WEBHOOK_ALLOW_HOSTS")),
 		WebhookSecretFile:   strings.TrimSpace(getenv("CODEX_MCP_WEBHOOK_SECRET_FILE")),
 		WebhookSecretHash:   shortSecretHash(getenv("CODEX_MCP_WEBHOOK_SECRET")),
 		DefaultWebhookURL:   strings.TrimSpace(getenv("CODEX_MCP_DEFAULT_WEBHOOK_URL")),

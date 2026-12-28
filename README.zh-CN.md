@@ -165,6 +165,10 @@ WantedBy=default.target
 | `CODEX_MCP_MAX_CONCURRENT_TURNS` | `16` | 全局最大并发 Codex 回合数（`1`–`64`） |
 | `CODEX_MCP_REVIEW_RESERVED_SLOTS` | `4` | 专供 `codex_review` 快车道预留的槽位数（`0` 到 `max-1`） |
 | `CODEX_MCP_QUEUE_WAIT_SEC` | `30` | 槽位满时的默认排队等待秒数（`0`–`120`，`0` 立即快失败） |
+| `CODEX_MCP_MAX_REVIEW_ROUNDS_PER_CWD` | `4` | 滚动窗口内同一 `cwd` 允许的最大 `codex_review` 轮数（`0` 禁用；防审查-修复无限循环） |
+| `CODEX_MCP_MAX_EXEC_ROUNDS_PER_CWD` | `8` | 滚动窗口内同一 `cwd` 允许的最大 `codex_exec` 发起次数（`0` 禁用） |
+| `CODEX_MCP_MAX_TURNS_PER_THREAD` | `8` | 单个 Codex 线程（`session_id`）允许的最大总轮数（`exec` + `resume`，`0` 禁用，跨重启有效） |
+| `CODEX_MCP_ROUND_WINDOW_SEC` | `3600` | 按 `cwd` 统计轮数上限的滚动时间窗口秒数（`60`–`86400`） |
 | `CODEX_MCP_BIN` | 自动探测 `codex` | 显式指定 `codex` 可执行文件路径 |
 | `CODEX_MCP_CONFIG_FILE` | `~/.codex/config.toml` | Codex 配置文件路径（监听热重载与 `tools/list_changed`） |
 | `CODEX_MCP_API_KEY_FILE` | 未设置 | 存放当前 `config.toml` 提供商 `env_key` 密钥的 `0600` 文件路径 |

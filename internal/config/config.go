@@ -24,7 +24,7 @@ import (
 
 const (
 	ServerName    = "codex-mcp"
-	ServerVersion = "3.0.0"
+	ServerVersion = "3.1.0"
 
 	DefaultTimeoutSec = 300
 	MaxTimeoutSec     = 1800
@@ -33,12 +33,16 @@ const (
 	MaxRecentEvents   = 25
 	MaxTrackedTurns   = 100
 
-	DefaultMaxConcurrentTurns  = 16
-	DefaultReviewReservedSlots = 4
-	DefaultQueueWaitSec        = 30
-	DefaultIdleTTLSec          = 1800
-	DefaultDaemonIdleTTLSec    = 3600
-	DefaultCatalogTTLSec       = 300
+	DefaultMaxConcurrentTurns    = 16
+	DefaultReviewReservedSlots   = 4
+	DefaultQueueWaitSec          = 30
+	DefaultMaxReviewRoundsPerCWD = 4
+	DefaultMaxExecRoundsPerCWD   = 8
+	DefaultMaxTurnsPerThread     = 8
+	DefaultRoundWindowSec        = 3600
+	DefaultIdleTTLSec            = 1800
+	DefaultDaemonIdleTTLSec      = 3600
+	DefaultCatalogTTLSec         = 300
 )
 
 // CodexConfig holds dynamically parsed fields from ~/.codex/config.toml.
@@ -650,6 +654,54 @@ func GetCatalogTTL() time.Duration {
 		return time.Duration(v) * time.Second
 	}
 	return time.Duration(DefaultCatalogTTLSec) * time.Second
+}
+
+// GetMaxReviewRoundsPerCWD returns the max codex_review rounds per cwd within
+// the rolling window (0 disables, default 4).
+func GetMaxReviewRoundsPerCWD() int {
+	raw := strings.TrimSpace(os.Getenv("CODEX_MCP_MAX_REVIEW_ROUNDS_PER_CWD"))
+	if raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= 0 && v <= 1000 {
+			return v
+		}
+	}
+	return DefaultMaxReviewRoundsPerCWD
+}
+
+// GetMaxExecRoundsPerCWD returns the max codex_exec starts per cwd within
+// the rolling window (0 disables, default 8).
+func GetMaxExecRoundsPerCWD() int {
+	raw := strings.TrimSpace(os.Getenv("CODEX_MCP_MAX_EXEC_ROUNDS_PER_CWD"))
+	if raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= 0 && v <= 1000 {
+			return v
+		}
+	}
+	return DefaultMaxExecRoundsPerCWD
+}
+
+// GetMaxTurnsPerThread returns the max total turns (exec + resume) per Codex
+// thread/session_id (0 disables, default 8).
+func GetMaxTurnsPerThread() int {
+	raw := strings.TrimSpace(os.Getenv("CODEX_MCP_MAX_TURNS_PER_THREAD"))
+	if raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= 0 && v <= 1000 {
+			return v
+		}
+	}
+	return DefaultMaxTurnsPerThread
+}
+
+// GetRoundWindow returns the rolling time window for per-cwd round limits
+// (60s..86400s, default 3600s).
+func GetRoundWindow() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("CODEX_MCP_ROUND_WINDOW_SEC"))
+	if raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= 60 && v <= 86400 {
+			return time.Duration(v) * time.Second
+		}
+	}
+	return time.Duration(DefaultRoundWindowSec) * time.Second
 }
 
 // BuildChildEnv constructs the sanitized child environment for codex app-server.

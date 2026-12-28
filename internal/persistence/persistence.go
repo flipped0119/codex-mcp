@@ -305,6 +305,38 @@ func ReadDiskLatest(sessionID string) map[string]any {
 	return out
 }
 
+// CountDiskTurnStarts counts recorded `turn_started` events in sessionID.ndjson.
+// If the NDJSON file does not exist but sessionID.latest.json does, it returns 1.
+func CountDiskTurnStarts(sessionID string) int {
+	ndjsonPath, latestPath, ok := StatePathsForSession(sessionID)
+	if !ok {
+		return 0
+	}
+	data, err := os.ReadFile(ndjsonPath)
+	if err == nil {
+		count := 0
+		for _, line := range strings.Split(string(data), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || !strings.Contains(trimmed, `"turn_started"`) {
+				continue
+			}
+			var ev struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal([]byte(trimmed), &ev) == nil && ev.Type == "turn_started" {
+				count++
+			}
+		}
+		if count > 0 {
+			return count
+		}
+	}
+	if _, err := os.Stat(latestPath); err == nil {
+		return 1
+	}
+	return 0
+}
+
 // IsProcessAlive reports whether a POSIX process with pid exists.
 func IsProcessAlive(pid int) bool {
 	if pid <= 0 {

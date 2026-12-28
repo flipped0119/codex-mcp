@@ -81,6 +81,7 @@ type Server struct {
 
 	mcpServer *mcpgoserver.MCPServer
 	slots     *SlotLimiter
+	rounds    *RoundGuard
 	watcher   *configWatcher
 
 	runtimeMu   sync.Mutex
@@ -104,7 +105,8 @@ type Server struct {
 func NewServer() *Server {
 	shutdownCtx, cancelShutdown := context.WithCancel(context.Background())
 	s := &Server{
-		slots: NewSlotLimiter(),
+		slots:  NewSlotLimiter(),
+		rounds: NewRoundGuard(),
 		runtimeInfo: DaemonRuntimeInfo{
 			Mode: "standalone",
 			PID:  os.Getpid(),
@@ -238,6 +240,11 @@ func (s *Server) ActiveTurnCount() int {
 // SlotStats returns live concurrency slot breakdown from the semaphore limiter.
 func (s *Server) SlotStats() ConcurrencyStats {
 	return s.slots.Stats()
+}
+
+// RoundLimits returns the active server-side round-limit guardrails.
+func (s *Server) RoundLimits() RoundLimits {
+	return s.rounds.Limits()
 }
 
 func (s *Server) withShutdownContext(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -620,7 +627,14 @@ func formatJSONToolResult(payload any, isError bool) *mcpgolib.CallToolResult {
 }
 
 func formatTurnToolResult(rec *appserver.TurnRecord, opts appserver.TurnPayloadOptions) *mcpgolib.CallToolResult {
+	return formatTurnToolResultWithBudget(rec, opts, nil)
+}
+
+func formatTurnToolResultWithBudget(rec *appserver.TurnRecord, opts appserver.TurnPayloadOptions, budget *RoundBudget) *mcpgolib.CallToolResult {
 	payload := appserver.BuildTurnPayloadObject(rec, opts)
+	if budget != nil {
+		payload["round_budget"] = budget
+	}
 	okVal, _ := payload["ok"].(bool)
 	return formatJSONToolResult(payload, !okVal)
 }
@@ -921,6 +935,18 @@ func (s *Server) handleCodexExec(ctx context.Context, req mcpgolib.CallToolReque
 	}
 	timeout := clampTimeoutFn(argFloatPtr(args, "timeout_sec"))
 	queueWaitSec := parseQueueWaitSec(args)
+	force := argBool(args, "force", false)
+
+	roundBudget, rollbackRound, err := s.rounds.ReserveExec(cwd, force)
+	if err != nil {
+		return toolErrorResult(err)
+	}
+	roundCommitted := false
+	defer func() {
+		if !roundCommitted {
+			rollbackRound()
+		}
+	}()
 
 	releaseSlot, err := s.slots.Acquire(ctx, false, queueWaitSec)
 	if err != nil {
@@ -1023,6 +1049,8 @@ func (s *Server) handleCodexExec(ctx context.Context, req mcpgolib.CallToolReque
 			WebhookURL:       webhookURL,
 		}, releaseSlot)
 		slotOwnedByTurn = true
+		roundCommitted = true
+		s.rounds.RecordThreadInitialTurn(threadID)
 		client.RegisterTurn(rec)
 		return nil
 	}
@@ -1042,17 +1070,17 @@ func (s *Server) handleCodexExec(ctx context.Context, req mcpgolib.CallToolReque
 		if err := s.waitForTaskTurn(ctx, client, rec); err != nil {
 			return nil, err
 		}
-		return formatTurnToolResult(rec, appserver.TurnPayloadOptions{Verbose: verbose}), nil
+		return formatTurnToolResultWithBudget(rec, appserver.TurnPayloadOptions{Verbose: verbose}, roundBudget), nil
 	}
 	if background {
-		return formatTurnToolResult(rec, appserver.TurnPayloadOptions{IsBackgroundStart: true}), nil
+		return formatTurnToolResultWithBudget(rec, appserver.TurnPayloadOptions{IsBackgroundStart: true}, roundBudget), nil
 	}
 	timedOut, detached := waitForTurnOrTimeout(ctx, client, rec, timeout, onTimeout)
-	return formatTurnToolResult(rec, appserver.TurnPayloadOptions{
+	return formatTurnToolResultWithBudget(rec, appserver.TurnPayloadOptions{
 		TimedOut:          timedOut,
 		DetachedOnTimeout: detached,
 		Verbose:           verbose,
-	}), nil
+	}, roundBudget), nil
 }
 
 func (s *Server) handleCodexResume(ctx context.Context, req mcpgolib.CallToolRequest) (*mcpgolib.CallToolResult, error) {
@@ -1126,6 +1154,18 @@ func (s *Server) handleCodexResume(ctx context.Context, req mcpgolib.CallToolReq
 	}
 	timeout := clampTimeoutFn(argFloatPtr(args, "timeout_sec"))
 	queueWaitSec := parseQueueWaitSec(args)
+	force := argBool(args, "force", false)
+
+	roundBudget, rollbackRound, err := s.rounds.ReserveResume(threadID, force)
+	if err != nil {
+		return toolErrorResult(err)
+	}
+	roundCommitted := false
+	defer func() {
+		if !roundCommitted {
+			rollbackRound()
+		}
+	}()
 
 	releaseSlot, err := s.slots.Acquire(ctx, false, queueWaitSec)
 	if err != nil {
@@ -1231,6 +1271,7 @@ func (s *Server) handleCodexResume(ctx context.Context, req mcpgolib.CallToolReq
 			WebhookURL:       webhookURL,
 		}, releaseSlot)
 		slotOwnedByTurn = true
+		roundCommitted = true
 		client.RegisterTurn(rec)
 		return nil
 	}
@@ -1250,17 +1291,17 @@ func (s *Server) handleCodexResume(ctx context.Context, req mcpgolib.CallToolReq
 		if err := s.waitForTaskTurn(ctx, client, rec); err != nil {
 			return nil, err
 		}
-		return formatTurnToolResult(rec, appserver.TurnPayloadOptions{Verbose: verbose}), nil
+		return formatTurnToolResultWithBudget(rec, appserver.TurnPayloadOptions{Verbose: verbose}, roundBudget), nil
 	}
 	if background {
-		return formatTurnToolResult(rec, appserver.TurnPayloadOptions{IsBackgroundStart: true}), nil
+		return formatTurnToolResultWithBudget(rec, appserver.TurnPayloadOptions{IsBackgroundStart: true}, roundBudget), nil
 	}
 	timedOut, detached := waitForTurnOrTimeout(ctx, client, rec, timeout, onTimeout)
-	return formatTurnToolResult(rec, appserver.TurnPayloadOptions{
+	return formatTurnToolResultWithBudget(rec, appserver.TurnPayloadOptions{
 		TimedOut:          timedOut,
 		DetachedOnTimeout: detached,
 		Verbose:           verbose,
-	}), nil
+	}, roundBudget), nil
 }
 
 func buildReviewTarget(base, commit, title, prompt string, uncommitted *bool) (map[string]any, error) {
@@ -1353,6 +1394,18 @@ func (s *Server) handleCodexReview(ctx context.Context, req mcpgolib.CallToolReq
 	if err != nil {
 		return toolErrorResult(err)
 	}
+
+	force := argBool(args, "force", false)
+	roundBudget, rollbackRound, err := s.rounds.ReserveReview(cwd, force)
+	if err != nil {
+		return toolErrorResult(err)
+	}
+	roundCommitted := false
+	defer func() {
+		if !roundCommitted {
+			rollbackRound()
+		}
+	}()
 
 	releaseSlot, err := s.slots.Acquire(ctx, true, queueWaitSec)
 	if err != nil {
@@ -1454,6 +1507,7 @@ func (s *Server) handleCodexReview(ctx context.Context, req mcpgolib.CallToolReq
 			WebhookURL:       webhookURL,
 		}, releaseSlot)
 		slotOwnedByTurn = true
+		roundCommitted = true
 		client.RegisterTurn(rec)
 		return nil
 	}
@@ -1477,17 +1531,17 @@ func (s *Server) handleCodexReview(ctx context.Context, req mcpgolib.CallToolReq
 		if err := s.waitForTaskTurn(ctx, client, rec); err != nil {
 			return nil, err
 		}
-		return formatTurnToolResult(rec, appserver.TurnPayloadOptions{Verbose: verbose}), nil
+		return formatTurnToolResultWithBudget(rec, appserver.TurnPayloadOptions{Verbose: verbose}, roundBudget), nil
 	}
 	if background {
-		return formatTurnToolResult(rec, appserver.TurnPayloadOptions{IsBackgroundStart: true}), nil
+		return formatTurnToolResultWithBudget(rec, appserver.TurnPayloadOptions{IsBackgroundStart: true}, roundBudget), nil
 	}
 	timedOut, detached := waitForTurnOrTimeout(ctx, client, rec, timeout, onTimeout)
-	return formatTurnToolResult(rec, appserver.TurnPayloadOptions{
+	return formatTurnToolResultWithBudget(rec, appserver.TurnPayloadOptions{
 		TimedOut:          timedOut,
 		DetachedOnTimeout: detached,
 		Verbose:           verbose,
-	}), nil
+	}, roundBudget), nil
 }
 
 // ─── codex_control (poll, batch poll, steer, interrupt, compact) ────────────
@@ -2073,6 +2127,7 @@ func (s *Server) handleCodexStatus(ctx context.Context, req mcpgolib.CallToolReq
 			"connected_clients": s.ConnectedClientCount(),
 		},
 		"concurrency":    s.SlotStats(),
+		"round_limits":   s.RoundLimits(),
 		"codex_bin":      config.ResolveCodexBin(),
 		"codex_version":  verVal,
 		"default_config": cfg,
@@ -2143,6 +2198,7 @@ func (s *Server) buildServerTools() []mcpgoserver.ServerTool {
 		mcpgolib.WithNumber("timeout_sec", mcpgolib.Description(fmt.Sprintf("Synchronous wait timeout in seconds (default %d, max %d; ignored when background=true).", config.DefaultTimeoutSec, config.MaxTimeoutSec))),
 		mcpgolib.WithString("on_timeout", mcpgolib.Enum("detach", "interrupt"), mcpgolib.Description("Behavior if synchronous timeout_sec elapses while turn is still running: \"detach\" (default, keeps turn running in background) or \"interrupt\" (sends turn/interrupt).")),
 		mcpgolib.WithNumber("queue_wait_sec", mcpgolib.Description(queueWaitDesc)),
+		mcpgolib.WithBoolean("force", mcpgolib.Description("Only set true when the user explicitly authorizes exceeding the per-cwd exec round limit.")),
 		mcpgolib.WithBoolean("verbose", mcpgolib.Description("Include full command history and detailed arrays in the MCP response (default false for compact summaries).")),
 	)
 
@@ -2162,11 +2218,12 @@ func (s *Server) buildServerTools() []mcpgoserver.ServerTool {
 		mcpgolib.WithNumber("timeout_sec"),
 		mcpgolib.WithString("on_timeout", mcpgolib.Enum("detach", "interrupt"), mcpgolib.Description("Behavior on sync timeout: \"detach\" (default) keeps running in background; \"interrupt\" stops the turn.")),
 		mcpgolib.WithNumber("queue_wait_sec", mcpgolib.Description(queueWaitDesc)),
+		mcpgolib.WithBoolean("force", mcpgolib.Description("Only set true when the user explicitly authorizes exceeding the per-thread turn limit.")),
 		mcpgolib.WithBoolean("verbose"),
 	)
 
 	reviewTool := mcpgolib.NewTool("codex_review",
-		mcpgolib.WithDescription(fmt.Sprintf("Run a read-only native Codex code review via `codex app-server` `review/start` (live default model=%s) against uncommitted changes, a base branch, a commit SHA, or custom instructions (can combine `prompt` with `base`, `commit`, or `uncommitted: true`). Uses reserved review fast-lane slots. Supports sync or `background: true` / MCP Tasks.", defaultModel)),
+		mcpgolib.WithDescription(fmt.Sprintf("Run a read-only native Codex code review via `codex app-server` `review/start` (live default model=%s) against uncommitted changes, a base branch, a commit SHA, or custom instructions (can combine `prompt` with `base`, `commit`, or `uncommitted: true`). Uses reserved review fast-lane slots and enforces a server-side per-cwd review round limit (check `round_budget` in response). Supports sync or `background: true` / MCP Tasks.", defaultModel)),
 		mcpgolib.WithReadOnlyHintAnnotation(true),
 		mcpgolib.WithDestructiveHintAnnotation(false),
 		mcpgolib.WithTaskSupport(mcpgolib.TaskSupportOptional),
@@ -2185,6 +2242,7 @@ func (s *Server) buildServerTools() []mcpgoserver.ServerTool {
 		mcpgolib.WithNumber("timeout_sec"),
 		mcpgolib.WithString("on_timeout", mcpgolib.Enum("detach", "interrupt")),
 		mcpgolib.WithNumber("queue_wait_sec", mcpgolib.Description(queueWaitDesc)),
+		mcpgolib.WithBoolean("force", mcpgolib.Description("Only set true when the user explicitly authorizes exceeding the per-cwd review round limit.")),
 		mcpgolib.WithBoolean("verbose"),
 	)
 
