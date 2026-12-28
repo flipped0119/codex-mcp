@@ -1,6 +1,7 @@
-// Package mcp implements the codex-mcp v3.0.0 MCP server powered by
+// Package mcp implements the codex-mcp v3.2.0 MCP server powered by
 // github.com/mark3labs/mcp-go, with semaphore-backed review-reserved
 // concurrency queueing, fsnotify config hot-reloading, native MCP Tasks,
+// interactive approval/user-input bridging, thread forking & discovery,
 // and all 5 Codex MCP tools.
 package mcp
 
@@ -617,6 +618,39 @@ func parseReasoningEffort(raw string) string {
 	}
 }
 
+func parseOutputSchema(args map[string]any) (map[string]any, error) {
+	if args == nil {
+		return nil, nil
+	}
+	raw, exists := args["output_schema"]
+	if !exists || raw == nil {
+		return nil, nil
+	}
+	schema, ok := raw.(map[string]any)
+	if !ok || schema == nil {
+		return nil, errors.New("`output_schema` must be a JSON object")
+	}
+	return schema, nil
+}
+
+func parseApprovalPolicy(args map[string]any, fallback string) (string, error) {
+	raw := argString(args, "approval_policy")
+	if raw == "" {
+		switch fallback {
+		case "never", "on-request", "untrusted":
+			return fallback, nil
+		default:
+			return "never", nil
+		}
+	}
+	switch raw {
+	case "never", "on-request", "untrusted":
+		return raw, nil
+	default:
+		return "", fmt.Errorf("invalid `approval_policy` %q: expected one of \"never\", \"on-request\", \"untrusted\"", raw)
+	}
+}
+
 func buildUserInput(prompt string, rawImages any, cwd string) []map[string]any {
 	input := []map[string]any{
 		{
@@ -654,9 +688,16 @@ func formatTurnToolResult(rec *appserver.TurnRecord, opts appserver.TurnPayloadO
 }
 
 func formatTurnToolResultWithBudget(rec *appserver.TurnRecord, opts appserver.TurnPayloadOptions, budget *RoundBudget) *mcpgolib.CallToolResult {
+	return formatTurnToolResultWithExtras(rec, opts, budget, nil)
+}
+
+func formatTurnToolResultWithExtras(rec *appserver.TurnRecord, opts appserver.TurnPayloadOptions, budget *RoundBudget, extras map[string]any) *mcpgolib.CallToolResult {
 	payload := appserver.BuildTurnPayloadObject(rec, opts)
 	if budget != nil {
 		payload["round_budget"] = budget
+	}
+	for k, v := range extras {
+		payload[k] = v
 	}
 	okVal, _ := payload["ok"].(bool)
 	return formatJSONToolResult(payload, !okVal)
@@ -860,29 +901,56 @@ func formatTurnHeartbeat(rec *appserver.TurnRecord) string {
 
 func (s *Server) waitForTurnOrTimeout(ctx context.Context, req mcpgolib.CallToolRequest, client *appserver.Client, rec *appserver.TurnRecord, timeout time.Duration, onTimeout string) (timedOut, detached bool) {
 	defer rec.ClearProgress()
+	if st, _ := rec.StatusAndWakeCh(); st == "waitingForInput" {
+		return false, false
+	}
 	stopHB := s.startWaitHeartbeat(ctx, req, rec.NextProgressSeq, func() string { return formatTurnHeartbeat(rec) })
 	defer stopHB()
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
-	select {
-	case <-rec.DoneCh:
-		return false, false
-	case <-ctx.Done():
-		// Client disconnect/cancellation NEVER interrupts the Codex turn.
-		return false, rec.GetStatus() == "inProgress"
-	case <-timer.C:
-		if rec.GetStatus() != "inProgress" {
+	for {
+		status, wakeCh := rec.StatusAndWakeCh()
+		if status == "waitingForInput" {
 			return false, false
 		}
-		if onTimeout == "interrupt" {
-			intCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_, _ = interruptTurnWithRetry(intCtx, client, rec, rec.ThreadID, rec.GetActiveTurnID())
-			cancel()
-			return true, false
+		if status != "inProgress" {
+			select {
+			case <-rec.DoneCh:
+			case <-ctx.Done():
+			case <-timer.C:
+			}
+			return false, false
 		}
-		return false, true
+		select {
+		case <-rec.DoneCh:
+			return false, false
+		case <-wakeCh:
+			// Re-check status atomically at top of loop.
+		case <-ctx.Done():
+			// Client disconnect/cancellation NEVER interrupts the Codex turn.
+			return false, rec.GetStatus() == "inProgress"
+		case <-timer.C:
+			st := rec.GetStatus()
+			if st != "inProgress" {
+				if st != "waitingForInput" {
+					select {
+					case <-rec.DoneCh:
+					case <-ctx.Done():
+					case <-time.After(2 * time.Second):
+					}
+				}
+				return false, false
+			}
+			if onTimeout == "interrupt" {
+				intCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_, _ = interruptTurnWithRetry(intCtx, client, rec, rec.ThreadID, rec.GetActiveTurnID())
+				cancel()
+				return true, false
+			}
+			return false, true
+		}
 	}
 }
 
@@ -898,11 +966,11 @@ func (s *Server) waitForTaskTurn(ctx context.Context, client *appserver.Client, 
 			return ctx.Err()
 		}
 		// Native MCP tasks/cancel (or TTL expiry) cancels ctx -> interrupt Codex turn cleanly.
-		if rec.GetStatus() == "inProgress" {
+		if rec.IsActive() {
 			intCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_, _ = interruptTurnWithRetry(intCtx, client, rec, rec.ThreadID, rec.GetActiveTurnID())
 			cancel()
-			if rec.GetStatus() == "inProgress" {
+			if rec.IsActive() {
 				timer := time.NewTimer(2 * time.Second)
 				select {
 				case <-rec.DoneCh:
@@ -910,7 +978,7 @@ func (s *Server) waitForTaskTurn(ctx context.Context, client *appserver.Client, 
 				}
 				timer.Stop()
 			}
-			if rec.GetStatus() == "inProgress" {
+			if rec.IsActive() {
 				client.ForceMarkInterrupted(rec)
 			}
 		}
@@ -935,7 +1003,7 @@ func resolveDiskTurn(threadID string) map[string]any {
 		appServerPID = int(v)
 	}
 
-	isOrphaned := status == "inProgress" && (ownerPID == os.Getpid() ||
+	isOrphaned := appserver.IsActiveStatus(status) && (ownerPID == os.Getpid() ||
 		!persistence.IsProcessAlive(ownerPID) ||
 		(hasAppServerPID && !persistence.IsProcessAlive(appServerPID)))
 
@@ -1026,6 +1094,14 @@ func (s *Server) handleCodexExec(ctx context.Context, req mcpgolib.CallToolReque
 	case "read-only", "workspace-write", "danger-full-access":
 		sandbox = argString(args, "sandbox")
 	}
+	approvalPolicy, err := parseApprovalPolicy(args, "never")
+	if err != nil {
+		return toolErrorResult(err)
+	}
+	outputSchema, err := parseOutputSchema(args)
+	if err != nil {
+		return toolErrorResult(err)
+	}
 	model := argString(args, "model")
 	effort := parseReasoningEffort(argString(args, "reasoning_effort"))
 	background := argBool(args, "background", false)
@@ -1078,7 +1154,7 @@ func (s *Server) handleCodexExec(ctx context.Context, req mcpgolib.CallToolReque
 
 	threadParams := map[string]any{
 		"cwd":            cwd,
-		"approvalPolicy": "never",
+		"approvalPolicy": approvalPolicy,
 		"sandbox":        sandbox,
 		"ephemeral":      false,
 	}
@@ -1104,18 +1180,22 @@ func (s *Server) handleCodexExec(ctx context.Context, req mcpgolib.CallToolReque
 		return toolErrorResult(errors.New("codex app-server thread/start did not return thread.id"))
 	}
 	s.Mgr.MarkThreadLoaded(client.ClientKey, threadID)
+	s.Mgr.RecordThreadMeta(threadID, gateway, approvalPolicy)
 
 	turnParams := map[string]any{
 		"threadId":       threadID,
 		"input":          buildUserInput(prompt, args["images"], cwd),
 		"cwd":            cwd,
-		"approvalPolicy": "never",
+		"approvalPolicy": approvalPolicy,
 	}
 	if model != "" {
 		turnParams["model"] = model
 	}
 	if effort != "" {
 		turnParams["effort"] = effort
+	}
+	if outputSchema != nil {
+		turnParams["outputSchema"] = outputSchema
 	}
 
 	progressToken, emitProgress := s.makeProgressEmitter(ctx, req, !background || isTask)
@@ -1145,6 +1225,7 @@ func (s *Server) handleCodexExec(ctx context.Context, req mcpgolib.CallToolReque
 			Gateway:          gateway,
 			Tool:             "exec",
 			Sandbox:          sandbox,
+			ApprovalPolicy:   approvalPolicy,
 			DisableNestedMCP: disableNestedMCP,
 			AppServerPID:     client.PID(),
 			Model:            effModel,
@@ -1210,7 +1291,7 @@ func (s *Server) handleCodexResume(ctx context.Context, req mcpgolib.CallToolReq
 	}
 
 	prevRec := s.Mgr.GetLatestTurn(threadID)
-	if prevRec != nil && prevRec.GetStatus() == "inProgress" {
+	if prevRec != nil && prevRec.IsActive() {
 		if prevRec.IsFinalizing() {
 			waitTimer := time.NewTimer(2 * time.Second)
 			select {
@@ -1225,9 +1306,19 @@ func (s *Server) handleCodexResume(ctx context.Context, req mcpgolib.CallToolReq
 			}
 			waitTimer.Stop()
 		}
-		if prevRec.GetStatus() == "inProgress" {
+		if prevRec.IsActive() {
+			if prevRec.GetStatus() == "waitingForInput" {
+				return toolErrorResult(fmt.Errorf("session %s is paused waiting for approval/input on turn %s; answer via codex_control(action=\"respond\") or interrupt before calling codex_resume", threadID, prevRec.GetActiveTurnID()))
+			}
 			return toolErrorResult(fmt.Errorf("session %s still has an active turn (%s) in progress; use codex_control(action=\"steer\" or \"interrupt\") or wait for it to finish before calling codex_resume", threadID, prevRec.GetActiveTurnID()))
 		}
+	}
+	var diskLatest map[string]any
+	readDiskOnce := func() map[string]any {
+		if diskLatest == nil {
+			diskLatest = persistence.ReadDiskLatest(threadID)
+		}
+		return diskLatest
 	}
 	gateway := argString(args, "gateway")
 	if gateway != "magpie" && gateway != "default" {
@@ -1235,7 +1326,7 @@ func (s *Server) handleCodexResume(ctx context.Context, req mcpgolib.CallToolReq
 			gateway = prevRec.Gateway
 		} else if gw := s.Mgr.GetGatewayForThread(threadID); gw != "" {
 			gateway = gw
-		} else if disk := persistence.ReadDiskLatest(threadID); disk != nil {
+		} else if disk := readDiskOnce(); disk != nil {
 			if gw, ok := disk["gateway"].(string); ok && gw != "" {
 				gateway = gw
 			}
@@ -1243,6 +1334,25 @@ func (s *Server) handleCodexResume(ctx context.Context, req mcpgolib.CallToolReq
 		if gateway != "magpie" {
 			gateway = "default"
 		}
+	}
+
+	fallbackApproval := ""
+	if prevRec != nil && prevRec.ApprovalPolicy != "" {
+		fallbackApproval = prevRec.ApprovalPolicy
+	} else if ap := s.Mgr.GetApprovalPolicyForThread(threadID); ap != "" {
+		fallbackApproval = ap
+	} else if disk := readDiskOnce(); disk != nil {
+		if ap, ok := disk["approval_policy"].(string); ok && ap != "" {
+			fallbackApproval = ap
+		}
+	}
+	approvalPolicy, err := parseApprovalPolicy(args, fallbackApproval)
+	if err != nil {
+		return toolErrorResult(err)
+	}
+	outputSchema, err := parseOutputSchema(args)
+	if err != nil {
+		return toolErrorResult(err)
 	}
 
 	model := argString(args, "model")
@@ -1300,7 +1410,7 @@ func (s *Server) handleCodexResume(ctx context.Context, req mcpgolib.CallToolReq
 		resumeParams := map[string]any{
 			"threadId":       threadID,
 			"cwd":            cwd,
-			"approvalPolicy": "never",
+			"approvalPolicy": approvalPolicy,
 			"excludeTurns":   true,
 		}
 		if model != "" {
@@ -1322,18 +1432,22 @@ func (s *Server) handleCodexResume(ctx context.Context, req mcpgolib.CallToolReq
 		resumedModel = prevRec.Model
 		resumedEffort = prevRec.ReasoningEffort
 	}
+	s.Mgr.RecordThreadMeta(threadID, gateway, approvalPolicy)
 
 	turnParams := map[string]any{
 		"threadId":       threadID,
 		"input":          buildUserInput(prompt, args["images"], cwd),
 		"cwd":            cwd,
-		"approvalPolicy": "never",
+		"approvalPolicy": approvalPolicy,
 	}
 	if model != "" {
 		turnParams["model"] = model
 	}
 	if effort != "" {
 		turnParams["effort"] = effort
+	}
+	if outputSchema != nil {
+		turnParams["outputSchema"] = outputSchema
 	}
 
 	progressToken, emitProgress := s.makeProgressEmitter(ctx, req, !background || isTask)
@@ -1367,6 +1481,7 @@ func (s *Server) handleCodexResume(ctx context.Context, req mcpgolib.CallToolReq
 			Gateway:          gateway,
 			Tool:             "resume",
 			Sandbox:          sandbox,
+			ApprovalPolicy:   approvalPolicy,
 			DisableNestedMCP: disableNestedMCP,
 			AppServerPID:     client.PID(),
 			Model:            effModel,
@@ -1410,7 +1525,11 @@ func (s *Server) handleCodexResume(ctx context.Context, req mcpgolib.CallToolReq
 	}, roundBudget), nil
 }
 
-func buildReviewTarget(base, commit, title, prompt string, uncommitted *bool) (map[string]any, error) {
+const adversarialReviewRubric = `Conduct an adversarial code review:
+- Challenge core architectural assumptions, concurrency/race conditions, failure modes, security/trust boundaries, data-integrity edge cases, and unnecessary complexity or dead abstractions.
+- Report only concrete, evidence-backed findings with file/line references: prioritize blocking P0/P1 defects and concise P2 notes. Omit style nits and speculative complaints.`
+
+func buildReviewTarget(base, commit, title, prompt string, uncommitted *bool, adversarial bool) (map[string]any, error) {
 	if base != "" && commit != "" {
 		return nil, errors.New("Cannot specify both `base` and `commit` in codex_review; choose one review target.")
 	}
@@ -1419,6 +1538,34 @@ func buildReviewTarget(base, commit, title, prompt string, uncommitted *bool) (m
 	}
 	if uncommitted != nil && !*uncommitted && base == "" && commit == "" && prompt == "" {
 		return nil, errors.New("Cannot set `uncommitted: false` without specifying `base`, `commit`, or `prompt` in codex_review.")
+	}
+	if adversarial {
+		var scope string
+		switch {
+		case commit != "":
+			titlePart := ""
+			if title != "" {
+				titlePart = fmt.Sprintf(" (%s)", title)
+			}
+			scope = fmt.Sprintf("Review the changes introduced by commit %s%s (inspect via `git show %s`).", commit, titlePart, commit)
+		case base != "":
+			scope = fmt.Sprintf("Review all changes on the current branch relative to base branch %q (inspect via `git diff %s...HEAD`).", base, base)
+		case (uncommitted != nil && *uncommitted) || (uncommitted == nil && prompt == ""):
+			scope = "Review all uncommitted changes (staged, unstaged, and untracked files; inspect via `git status` and `git diff`)."
+		}
+		var instructions string
+		if scope != "" {
+			instructions = scope + "\n\n" + adversarialReviewRubric
+			if prompt != "" {
+				instructions += "\n\nAdditional review instructions:\n\n" + prompt
+			}
+		} else {
+			instructions = adversarialReviewRubric + "\n\nReview instructions:\n\n" + prompt
+		}
+		return map[string]any{
+			"type":         "custom",
+			"instructions": instructions,
+		}, nil
 	}
 	if prompt != "" && commit != "" {
 		titlePart := ""
@@ -1496,6 +1643,7 @@ func (s *Server) handleCodexReview(ctx context.Context, req mcpgolib.CallToolReq
 		argString(args, "title"),
 		argString(args, "prompt"),
 		argBoolPtr(args, "uncommitted"),
+		argBool(args, "adversarial", false),
 	)
 	if err != nil {
 		return toolErrorResult(err)
@@ -1691,27 +1839,38 @@ func (s *Server) handleBatchPoll(ctx context.Context, req mcpgolib.CallToolReque
 
 	diskCache := make(map[string]map[string]any)
 	var liveInProgress []*appserver.TurnRecord
-	alreadyTerminalCount := 0
+	alreadyReadyCount := 0
 
 	for _, sid := range sessionIDs {
 		rec := s.Mgr.GetLatestTurn(sid)
 		if rec != nil {
-			if rec.GetStatus() == "inProgress" {
+			st := rec.GetStatus()
+			if st == "inProgress" {
 				liveInProgress = append(liveInProgress, rec)
+			} else if st == "waitingForInput" {
+				// waitingForInput: already ready for caller attention.
+				alreadyReadyCount++
 			} else {
-				alreadyTerminalCount++
+				// Terminal status: only count as ready once closeDone() has finished
+				// finalization and slot release.
+				select {
+				case <-rec.DoneCh:
+					alreadyReadyCount++
+				default:
+					liveInProgress = append(liveInProgress, rec)
+				}
 			}
 		} else {
 			fromDisk := resolveDiskTurn(sid)
 			diskCache[sid] = fromDisk
 			if fromDisk == nil || fromDisk["status"] != "inProgress" {
-				alreadyTerminalCount++
+				alreadyReadyCount++
 			}
 		}
 	}
 
 	shouldWait := waitSecPtr != nil && *waitSecPtr > 0 && len(liveInProgress) > 0 &&
-		!(waitMode == "any" && alreadyTerminalCount > 0)
+		!(waitMode == "any" && alreadyReadyCount > 0)
 
 	if shouldWait {
 		clampedSec := *waitSecPtr
@@ -1731,13 +1890,32 @@ func (s *Server) handleBatchPoll(ctx context.Context, req mcpgolib.CallToolReque
 			}
 			return fmt.Sprintf("codex batch poll: %d/%d inProgress", running, len(sessionIDs))
 		})
+		waitOne := func(r *appserver.TurnRecord) bool {
+			for {
+				st, wakeCh := r.StatusAndWakeCh()
+				if st == "waitingForInput" {
+					return true
+				}
+				if st != "inProgress" {
+					select {
+					case <-r.DoneCh:
+						return true
+					case <-waitCtx.Done():
+						return false
+					}
+				}
+				select {
+				case <-r.DoneCh:
+					return true
+				case <-wakeCh:
+				case <-waitCtx.Done():
+					return false
+				}
+			}
+		}
 		if waitMode == "all" {
 			for _, rec := range liveInProgress {
-				select {
-				case <-rec.DoneCh:
-				case <-waitCtx.Done():
-				}
-				if waitCtx.Err() != nil {
+				if !waitOne(rec) || waitCtx.Err() != nil {
 					break
 				}
 			}
@@ -1748,13 +1926,12 @@ func (s *Server) handleBatchPoll(ctx context.Context, req mcpgolib.CallToolReque
 				wg.Add(1)
 				go func(r *appserver.TurnRecord) {
 					defer wg.Done()
+					if !waitOne(r) {
+						return
+					}
 					select {
-					case <-r.DoneCh:
-						select {
-						case anyDone <- struct{}{}:
-						default:
-						}
-					case <-waitCtx.Done():
+					case anyDone <- struct{}{}:
+					default:
 					}
 				}(rec)
 			}
@@ -1773,6 +1950,7 @@ func (s *Server) handleBatchPoll(ctx context.Context, req mcpgolib.CallToolReque
 	completedIDs := make([]string, 0)
 	failedIDs := make([]string, 0)
 	inProgressIDs := make([]string, 0)
+	waitingInputIDs := make([]string, 0)
 
 	for _, sid := range sessionIDs {
 		cursor := globalCursor
@@ -1810,6 +1988,8 @@ func (s *Server) handleBatchPoll(ctx context.Context, req mcpgolib.CallToolReque
 		okFlag, _ := entryPayload["ok"].(bool)
 		if st == "inProgress" {
 			inProgressIDs = append(inProgressIDs, sid)
+		} else if st == "waitingForInput" {
+			waitingInputIDs = append(waitingInputIDs, sid)
 		} else if st == "completed" && okFlag {
 			completedIDs = append(completedIDs, sid)
 		} else {
@@ -1826,10 +2006,287 @@ func (s *Server) handleBatchPoll(ctx context.Context, req mcpgolib.CallToolReque
 		"in_progress_ids": inProgressIDs,
 		"results":         results,
 	}
+	if len(waitingInputIDs) > 0 {
+		out["waiting_input_ids"] = waitingInputIDs
+	}
 	if ctx.Err() != nil {
 		out["poll_cancelled"] = true
 	}
 	return formatJSONToolResult(out, false), nil
+}
+
+func (s *Server) handleCodexFork(ctx context.Context, req mcpgolib.CallToolRequest, args map[string]any, parentThreadID string, prevRec *appserver.TurnRecord, gateway string, disableNestedMCP bool) (*mcpgolib.CallToolResult, error) {
+	isTask := req.Params.Task != nil
+
+	var diskLatest map[string]any
+	diskRead := false
+	readDiskOnce := func() map[string]any {
+		if !diskRead {
+			diskRead = true
+			diskLatest = persistence.ReadDiskLatest(parentThreadID)
+		}
+		return diskLatest
+	}
+
+	explicitCWD := argString(args, "cwd")
+	defaultCWD := s.resolveDefaultCWD(ctx)
+	if prevRec != nil && prevRec.CWD != "" {
+		defaultCWD = prevRec.CWD
+	} else if disk := readDiskOnce(); disk != nil {
+		if dCWD, ok := disk["cwd"].(string); ok && dCWD != "" {
+			defaultCWD = dCWD
+		}
+	}
+	cwd, err := config.ValidateDirectory(explicitCWD, defaultCWD)
+	if err != nil {
+		return toolErrorResult(err)
+	}
+
+	model := argString(args, "model")
+	effort := parseReasoningEffort(argString(args, "reasoning_effort"))
+
+	sandbox := ""
+	switch rawSandbox := argString(args, "sandbox"); rawSandbox {
+	case "read-only", "workspace-write", "danger-full-access":
+		sandbox = rawSandbox
+	case "":
+		if prevRec != nil && prevRec.Sandbox != "" {
+			sandbox = prevRec.Sandbox
+		}
+	default:
+		return toolErrorResult(fmt.Errorf("invalid `sandbox` %q: expected one of \"read-only\", \"workspace-write\", \"danger-full-access\"", rawSandbox))
+	}
+
+	fallbackApproval := ""
+	if prevRec != nil && prevRec.ApprovalPolicy != "" {
+		fallbackApproval = prevRec.ApprovalPolicy
+	} else if ap := s.Mgr.GetApprovalPolicyForThread(parentThreadID); ap != "" {
+		fallbackApproval = ap
+	} else if disk := readDiskOnce(); disk != nil {
+		if ap, ok := disk["approval_policy"].(string); ok && ap != "" {
+			fallbackApproval = ap
+		}
+	}
+	approvalPolicy, err := parseApprovalPolicy(args, fallbackApproval)
+	if err != nil {
+		return toolErrorResult(err)
+	}
+
+	prompt := argString(args, "prompt")
+	var outputSchema map[string]any
+	var webhookURL string
+	var roundBudget *RoundBudget
+	rollbackRound := func() {}
+	roundCommitted := false
+	releaseSlot := func() {}
+	slotOwnedByTurn := false
+
+	background := argBool(args, "background", false)
+	onTimeout := "detach"
+	if argString(args, "on_timeout") == "interrupt" {
+		onTimeout = "interrupt"
+	}
+	verbose := argBool(args, "verbose", false)
+	timeout := clampTimeoutFn(argFloatPtr(args, "timeout_sec"))
+	queueWaitSec := parseQueueWaitSec(args)
+	force := argBool(args, "force", false)
+
+	if prompt != "" {
+		outputSchema, err = parseOutputSchema(args)
+		if err != nil {
+			return toolErrorResult(err)
+		}
+		webhookURL, err = persistence.ResolveAndValidateWebhookURL(argString(args, "webhook_url"))
+		if err != nil {
+			return toolErrorResult(err)
+		}
+		roundBudget, rollbackRound, err = s.rounds.ReserveExec(cwd, force)
+		if err != nil {
+			return toolErrorResult(err)
+		}
+		defer func() {
+			if !roundCommitted {
+				rollbackRound()
+			}
+		}()
+
+		releaseSlot, err = s.slots.Acquire(ctx, false, queueWaitSec)
+		if err != nil {
+			if isTask && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return toolErrorResult(err)
+		}
+		defer func() {
+			if !slotOwnedByTurn {
+				releaseSlot()
+			}
+		}()
+	}
+
+	if err := runGatewayPreChecks(ctx, gateway, model); err != nil {
+		return toolErrorResult(err)
+	}
+	client, err := s.Mgr.GetClient(ctx, gateway, disableNestedMCP)
+	if err != nil {
+		return toolErrorResult(err)
+	}
+
+	forkParams := map[string]any{
+		"threadId":       parentThreadID,
+		"approvalPolicy": approvalPolicy,
+	}
+	if explicitCWD != "" {
+		forkParams["cwd"] = cwd
+	}
+	if model != "" {
+		forkParams["model"] = model
+	}
+	if sandbox != "" {
+		forkParams["sandbox"] = sandbox
+	}
+
+	rawFork, err := client.Request(ctx, "thread/fork", forkParams, 30*time.Second, nil)
+	if err != nil {
+		return toolErrorResult(err)
+	}
+	var forkRes struct {
+		Thread struct {
+			ID  string `json:"id"`
+			CWD string `json:"cwd"`
+		} `json:"thread"`
+		CWD             string `json:"cwd"`
+		Model           string `json:"model"`
+		ReasoningEffort string `json:"reasoningEffort"`
+	}
+	_ = json.Unmarshal(rawFork, &forkRes)
+	newThreadID := forkRes.Thread.ID
+	if newThreadID == "" {
+		return toolErrorResult(errors.New("codex app-server thread/fork did not return thread.id"))
+	}
+	if explicitCWD == "" {
+		if forkRes.CWD != "" {
+			cwd = forkRes.CWD
+		} else if forkRes.Thread.CWD != "" {
+			cwd = forkRes.Thread.CWD
+		}
+	}
+	s.Mgr.MarkThreadLoaded(client.ClientKey, newThreadID)
+	s.Mgr.RecordThreadMeta(newThreadID, gateway, approvalPolicy)
+
+	effModel := model
+	if effModel == "" {
+		effModel = forkRes.Model
+	}
+	if effModel == "" && prevRec != nil {
+		effModel = prevRec.Model
+	}
+	effEffort := effort
+	if effEffort == "" {
+		effEffort = forkRes.ReasoningEffort
+	}
+	if effEffort == "" && prevRec != nil {
+		effEffort = prevRec.ReasoningEffort
+	}
+
+	if prompt == "" {
+		out := map[string]any{
+			"ok":                true,
+			"action":            "fork",
+			"parent_session_id": parentThreadID,
+			"session_id":        newThreadID,
+			"cwd":               cwd,
+			"model":             effModel,
+			"reasoning_effort":  effEffort,
+			"gateway":           gateway,
+			"approval_policy":   approvalPolicy,
+		}
+		if sandbox != "" {
+			out["sandbox"] = sandbox
+		}
+		return formatJSONToolResult(out, false), nil
+	}
+
+	turnParams := map[string]any{
+		"threadId":       newThreadID,
+		"input":          buildUserInput(prompt, args["images"], cwd),
+		"cwd":            cwd,
+		"approvalPolicy": approvalPolicy,
+	}
+	if model != "" {
+		turnParams["model"] = model
+	}
+	if effort != "" {
+		turnParams["effort"] = effort
+	}
+	if outputSchema != nil {
+		turnParams["outputSchema"] = outputSchema
+	}
+
+	progressToken, emitProgress := s.makeProgressEmitter(ctx, req, !background || isTask)
+
+	var rec *appserver.TurnRecord
+	registerFromResp := func(raw json.RawMessage) error {
+		var tr struct {
+			Turn struct {
+				ID string `json:"id"`
+			} `json:"turn"`
+		}
+		_ = json.Unmarshal(raw, &tr)
+		if tr.Turn.ID == "" {
+			return nil
+		}
+		rec = appserver.CreateTurnRecord(appserver.TurnParams{
+			ThreadID:         newThreadID,
+			ParentSessionID:  parentThreadID,
+			TurnID:           tr.Turn.ID,
+			Gateway:          gateway,
+			Tool:             "fork",
+			Sandbox:          sandbox,
+			ApprovalPolicy:   approvalPolicy,
+			DisableNestedMCP: disableNestedMCP,
+			AppServerPID:     client.PID(),
+			Model:            effModel,
+			ReasoningEffort:  effEffort,
+			CWD:              cwd,
+			ProgressToken:    progressToken,
+			EmitProgress:     emitProgress,
+			WebhookURL:       webhookURL,
+		}, releaseSlot)
+		slotOwnedByTurn = true
+		roundCommitted = true
+		s.rounds.RecordThreadInitialTurn(newThreadID)
+		client.RegisterTurn(rec)
+		return nil
+	}
+
+	rawTurn, err := client.Request(ctx, "turn/start", turnParams, 30*time.Second, registerFromResp)
+	if err != nil {
+		return toolErrorResult(err)
+	}
+	if rec == nil {
+		_ = registerFromResp(rawTurn)
+	}
+	if rec == nil {
+		return toolErrorResult(errors.New("codex app-server turn/start did not return turn.id"))
+	}
+
+	extras := map[string]any{"parent_session_id": parentThreadID}
+	if isTask {
+		if err := s.waitForTaskTurn(ctx, client, rec); err != nil {
+			return nil, err
+		}
+		return formatTurnToolResultWithExtras(rec, appserver.TurnPayloadOptions{Verbose: verbose}, roundBudget, extras), nil
+	}
+	if background {
+		return formatTurnToolResultWithExtras(rec, appserver.TurnPayloadOptions{IsBackgroundStart: true}, roundBudget, extras), nil
+	}
+	timedOut, detached := s.waitForTurnOrTimeout(ctx, req, client, rec, timeout, onTimeout)
+	return formatTurnToolResultWithExtras(rec, appserver.TurnPayloadOptions{
+		TimedOut:          timedOut,
+		DetachedOnTimeout: detached,
+		Verbose:           verbose,
+	}, roundBudget, extras), nil
 }
 
 func (s *Server) handleCodexControl(ctx context.Context, req mcpgolib.CallToolRequest) (*mcpgolib.CallToolResult, error) {
@@ -1859,7 +2316,12 @@ func (s *Server) handleCodexControl(ctx context.Context, req mcpgolib.CallToolRe
 			gateway = rec.Gateway
 		} else if gw := s.Mgr.GetGatewayForThread(threadID); gw != "" {
 			gateway = gw
-		} else {
+		} else if disk := persistence.ReadDiskLatest(threadID); disk != nil {
+			if gw, ok := disk["gateway"].(string); ok && gw != "" {
+				gateway = gw
+			}
+		}
+		if gateway != "magpie" {
 			gateway = "default"
 		}
 	}
@@ -1874,23 +2336,55 @@ func (s *Server) handleCodexControl(ctx context.Context, req mcpgolib.CallToolRe
 			}
 			return toolErrorResult(fmt.Errorf("No tracked turn found for session_id: %s", threadID))
 		}
-		if waitSecPtr := argFloatPtr(args, "wait_sec"); rec.GetStatus() == "inProgress" && waitSecPtr != nil && *waitSecPtr > 0 {
-			clamped := *waitSecPtr
-			if clamped < 1 {
-				clamped = 1
+		if waitSecPtr := argFloatPtr(args, "wait_sec"); waitSecPtr != nil && *waitSecPtr > 0 {
+			st, _ := rec.StatusAndWakeCh()
+			if st != "waitingForInput" {
+				needWait := st == "inProgress"
+				if !needWait {
+					select {
+					case <-rec.DoneCh:
+					default:
+						needWait = true
+					}
+				}
+				if needWait {
+					clamped := *waitSecPtr
+					if clamped < 1 {
+						clamped = 1
+					}
+					if clamped > 300 {
+						clamped = 300
+					}
+					stopHB := s.startWaitHeartbeat(ctx, req, nil, func() string { return formatTurnHeartbeat(rec) })
+					timer := time.NewTimer(time.Duration(clamped * float64(time.Second)))
+					for {
+						curSt, wakeCh := rec.StatusAndWakeCh()
+						if curSt == "waitingForInput" {
+							break
+						}
+						if curSt != "inProgress" {
+							select {
+							case <-rec.DoneCh:
+							case <-timer.C:
+							case <-ctx.Done():
+							}
+							break
+						}
+						select {
+						case <-rec.DoneCh:
+							goto pollWaitDone
+						case <-wakeCh:
+						case <-timer.C:
+							goto pollWaitDone
+						case <-ctx.Done():
+							goto pollWaitDone
+						}
+					}
+				pollWaitDone:
+					timer.Stop()
+					stopHB()
+				}
 			}
-			if clamped > 300 {
-				clamped = 300
-			}
-			stopHB := s.startWaitHeartbeat(ctx, req, nil, func() string { return formatTurnHeartbeat(rec) })
-			timer := time.NewTimer(time.Duration(clamped * float64(time.Second)))
-			select {
-			case <-rec.DoneCh:
-			case <-timer.C:
-			case <-ctx.Done():
-			}
-			timer.Stop()
-			stopHB()
 		}
 		return formatTurnToolResult(rec, appserver.TurnPayloadOptions{
 			IsPoll:        true,
@@ -1906,6 +2400,34 @@ func (s *Server) handleCodexControl(ctx context.Context, req mcpgolib.CallToolRe
 	} else if rec != nil {
 		disableNestedMCP = rec.DisableNestedMCP
 	}
+
+	if action == "fork" {
+		return s.handleCodexFork(ctx, req, args, threadID, rec, gateway, disableNestedMCP)
+	}
+
+	if action == "respond" {
+		client := s.Mgr.GetExistingClient(gateway, disableNestedMCP)
+		if client == nil {
+			return toolErrorResult(fmt.Errorf("no active app-server client with pending requests for session %s", threadID))
+		}
+		reqID, remaining, err := client.RespondToServerRequest(
+			threadID,
+			argString(args, "request_id"),
+			argString(args, "decision"),
+			args["answers"],
+		)
+		if err != nil {
+			return toolErrorResult(err)
+		}
+		return formatJSONToolResult(map[string]any{
+			"ok":                         true,
+			"action":                     "respond",
+			"session_id":                 threadID,
+			"request_id":                 reqID,
+			"remaining_pending_requests": remaining,
+		}, false), nil
+	}
+
 	client, err := s.Mgr.GetClient(ctx, gateway, disableNestedMCP)
 	if err != nil {
 		return toolErrorResult(err)
@@ -1918,7 +2440,7 @@ func (s *Server) handleCodexControl(ctx context.Context, req mcpgolib.CallToolRe
 			return toolErrorResult(errors.New("`prompt` is required when action=\"steer\""))
 		}
 		activeTurnID := argString(args, "turn_id")
-		if activeTurnID == "" && rec != nil && rec.GetStatus() == "inProgress" {
+		if activeTurnID == "" && rec != nil && rec.IsActive() {
 			activeTurnID = rec.GetActiveTurnID()
 		}
 		if activeTurnID == "" {
@@ -1944,7 +2466,7 @@ func (s *Server) handleCodexControl(ctx context.Context, req mcpgolib.CallToolRe
 
 	case "interrupt":
 		activeTurnID := argString(args, "turn_id")
-		if activeTurnID == "" && rec != nil && rec.GetStatus() == "inProgress" {
+		if activeTurnID == "" && rec != nil && rec.IsActive() {
 			activeTurnID = rec.GetActiveTurnID()
 		}
 		if activeTurnID == "" {
@@ -1963,6 +2485,9 @@ func (s *Server) handleCodexControl(ctx context.Context, req mcpgolib.CallToolRe
 		actualTurnID, err := interruptTurnWithRetry(ctx, client, rec, threadID, activeTurnID)
 		if err != nil {
 			return toolErrorResult(err)
+		}
+		if rec != nil {
+			client.MarkInterruptRequested(rec)
 		}
 		return formatJSONToolResult(map[string]any{
 			"ok":          true,
@@ -1996,7 +2521,7 @@ func (s *Server) handleCodexControl(ctx context.Context, req mcpgolib.CallToolRe
 		}, false), nil
 
 	default:
-		return toolErrorResult(fmt.Errorf("Unknown action %q. Expected one of: poll, steer, interrupt, compact", action))
+		return toolErrorResult(fmt.Errorf("Unknown action %q. Expected one of: poll, steer, interrupt, compact, respond, fork", action))
 	}
 }
 
@@ -2027,6 +2552,100 @@ func (s *Server) getCodexCLIVersion(forceRefresh bool) string {
 	return ver
 }
 
+func fetchCompactThreads(ctx context.Context, client *appserver.Client, limit int, cwdFilter, searchTerm string) ([]map[string]any, any, error) {
+	listParams := map[string]any{
+		"limit":         limit,
+		"sortKey":       "updated_at",
+		"sortDirection": "desc",
+	}
+	if cwdFilter != "" {
+		listParams["cwd"] = cwdFilter
+	}
+	if searchTerm != "" {
+		listParams["searchTerm"] = searchTerm
+	}
+	raw, err := client.Request(ctx, "thread/list", listParams, 8*time.Second, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	var parsed struct {
+		Data       []map[string]any `json:"data"`
+		Threads    []map[string]any `json:"threads"`
+		NextCursor any              `json:"nextCursor"`
+		NextCur2   any              `json:"next_cursor"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, nil, err
+	}
+	items := parsed.Data
+	if len(items) == 0 && len(parsed.Threads) > 0 {
+		items = parsed.Threads
+	}
+	nextCursor := parsed.NextCursor
+	if nextCursor == nil {
+		nextCursor = parsed.NextCur2
+	}
+
+	secrets := config.CollectSecretsToRedact()
+	firstStr := func(m map[string]any, keys ...string) string {
+		for _, k := range keys {
+			if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+		return ""
+	}
+	firstAny := func(m map[string]any, keys ...string) any {
+		for _, k := range keys {
+			if v, ok := m[k]; ok && v != nil {
+				return v
+			}
+		}
+		return nil
+	}
+
+	threads := make([]map[string]any, 0, len(items))
+	for _, it := range items {
+		sid := firstStr(it, "id", "threadId", "session_id")
+		if sid == "" {
+			continue
+		}
+		title := firstStr(it, "title", "preview", "firstMessage", "name")
+		if title != "" {
+			title = config.TruncateInline(config.RedactText(title, secrets), 120)
+		}
+		entry := map[string]any{
+			"session_id": sid,
+		}
+		if v := firstStr(it, "cwd"); v != "" {
+			entry["cwd"] = config.RedactText(v, secrets)
+		}
+		if v := firstStr(it, "model"); v != "" {
+			entry["model"] = v
+		}
+		if v := firstStr(it, "reasoningEffort", "reasoning_effort", "effort"); v != "" {
+			entry["reasoning_effort"] = v
+		}
+		if v := firstStr(it, "source"); v != "" {
+			entry["source"] = v
+		}
+		if v := firstStr(it, "originator"); v != "" {
+			entry["originator"] = v
+		}
+		if title != "" {
+			entry["title"] = title
+		}
+		if v := firstAny(it, "updatedAt", "updated_at"); v != nil {
+			entry["updated_at"] = v
+		}
+		if v := firstAny(it, "tokensUsed", "tokens_used"); v != nil {
+			entry["tokens_used"] = v
+		}
+		threads = append(threads, entry)
+	}
+	return threads, nextCursor, nil
+}
+
 func (s *Server) handleCodexStatus(ctx context.Context, req mcpgolib.CallToolRequest) (*mcpgolib.CallToolResult, error) {
 	ctx, cancelShutdown := s.withShutdownContext(ctx)
 	defer cancelShutdown()
@@ -2036,7 +2655,7 @@ func (s *Server) handleCodexStatus(ctx context.Context, req mcpgolib.CallToolReq
 	rawDetail := argString(args, "detail")
 	detail := "summary"
 	switch rawDetail {
-	case "summary", "models", "full":
+	case "summary", "models", "threads", "full":
 		detail = rawDetail
 	default:
 		if forceRefresh {
@@ -2044,6 +2663,21 @@ func (s *Server) handleCodexStatus(ctx context.Context, req mcpgolib.CallToolReq
 		}
 	}
 	includeModels := detail == "models" || detail == "full" || forceRefresh
+	includeThreads := detail == "threads" || detail == "full"
+
+	threadLimit := 15
+	if p := argFloatPtr(args, "limit"); p != nil {
+		v := int(*p)
+		if v < 1 {
+			v = 1
+		}
+		if v > 50 {
+			v = 50
+		}
+		threadLimit = v
+	}
+	searchTerm := argString(args, "search")
+
 	cwdFilter := argString(args, "cwd")
 	if cwdFilter != "" {
 		if filepath.IsAbs(cwdFilter) {
@@ -2070,8 +2704,11 @@ func (s *Server) handleCodexStatus(ctx context.Context, req mcpgolib.CallToolReq
 	var codexVersion string
 	var appServerInfo map[string]any
 	var gateways map[string]any
+	var threadsList []map[string]any
+	var nextCursor any
+	var threadsErr string
 
-	if !includeModels {
+	if !includeModels && !includeThreads {
 		codexVersion = s.getCodexCLIVersion(false)
 		existing := s.Mgr.GetExistingClient("default", false)
 		running := false
@@ -2098,6 +2735,51 @@ func (s *Server) handleCodexStatus(ctx context.Context, req mcpgolib.CallToolReq
 			"default": map[string]any{"base_url": defaultURLVal},
 			"magpie":  map[string]any{"base_url": config.MagpieBaseURL()},
 		}
+	} else if includeThreads && !includeModels {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			codexVersion = s.getCodexCLIVersion(false)
+		}()
+		go func() {
+			defer wg.Done()
+			client, err := s.Mgr.GetClient(ctx, "default", false)
+			if err != nil {
+				appServerInfo = map[string]any{"running": false, "error": err.Error()}
+				threadsList = []map[string]any{}
+				threadsErr = err.Error()
+				return
+			}
+			running, pid, ua := client.StatusInfo()
+			var pidVal, uaVal any
+			if running && pid > 0 {
+				pidVal = pid
+			}
+			if ua != "" {
+				uaVal = ua
+			}
+			appServerInfo = map[string]any{
+				"running":              running,
+				"pid":                  pidVal,
+				"user_agent":           uaVal,
+				"idle_ttl_sec":         int(config.GetIdleTTL().Seconds()),
+				"max_concurrent_turns": config.GetMaxConcurrentTurns(),
+			}
+			tl, nc, terr := fetchCompactThreads(ctx, client, threadLimit, cwdFilter, searchTerm)
+			if terr != nil {
+				threadsList = []map[string]any{}
+				threadsErr = terr.Error()
+				return
+			}
+			threadsList = tl
+			nextCursor = nc
+		}()
+		wg.Wait()
+		gateways = map[string]any{
+			"default": map[string]any{"base_url": defaultURLVal},
+			"magpie":  map[string]any{"base_url": config.MagpieBaseURL()},
+		}
 	} else {
 		var wg sync.WaitGroup
 		var verOut string
@@ -2115,39 +2797,70 @@ func (s *Server) handleCodexStatus(ctx context.Context, req mcpgolib.CallToolReq
 			client, err := s.Mgr.GetClient(ctx, "default", false)
 			if err != nil {
 				appOut = map[string]any{"running": false, "error": err.Error()}
+				if includeThreads {
+					threadsList = []map[string]any{}
+					threadsErr = err.Error()
+				}
 				return
 			}
-			rawList, err := client.Request(ctx, "model/list", map[string]any{"limit": 50}, 8*time.Second, nil)
-			if err != nil {
-				appOut = map[string]any{"running": false, "error": err.Error()}
+			var innerWG sync.WaitGroup
+			var modelsOut []map[string]any
+			var modelsErr error
+			innerWG.Add(1)
+			go func() {
+				defer innerWG.Done()
+				rawList, lerr := client.Request(ctx, "model/list", map[string]any{"limit": 50}, 8*time.Second, nil)
+				if lerr != nil {
+					modelsErr = lerr
+					return
+				}
+				var parsed struct {
+					Data []struct {
+						ID                     string  `json:"id"`
+						Model                  string  `json:"model"`
+						DisplayName            string  `json:"displayName"`
+						IsDefault              bool    `json:"isDefault"`
+						DefaultReasoningEffort *string `json:"defaultReasoningEffort"`
+					} `json:"data"`
+				}
+				_ = json.Unmarshal(rawList, &parsed)
+				modelsOut = make([]map[string]any, 0, len(parsed.Data))
+				for _, m := range parsed.Data {
+					id := m.ID
+					if id == "" {
+						id = m.Model
+					}
+					disp := m.DisplayName
+					if disp == "" {
+						disp = id
+					}
+					modelsOut = append(modelsOut, map[string]any{
+						"id":             id,
+						"display_name":   disp,
+						"is_default":     m.IsDefault,
+						"default_effort": m.DefaultReasoningEffort,
+					})
+				}
+			}()
+			if includeThreads {
+				innerWG.Add(1)
+				go func() {
+					defer innerWG.Done()
+					tl, nc, terr := fetchCompactThreads(ctx, client, threadLimit, cwdFilter, searchTerm)
+					if terr != nil {
+						threadsList = []map[string]any{}
+						threadsErr = terr.Error()
+						return
+					}
+					threadsList = tl
+					nextCursor = nc
+				}()
+			}
+			innerWG.Wait()
+
+			if modelsErr != nil {
+				appOut = map[string]any{"running": false, "error": modelsErr.Error()}
 				return
-			}
-			var parsed struct {
-				Data []struct {
-					ID                     string  `json:"id"`
-					Model                  string  `json:"model"`
-					DisplayName            string  `json:"displayName"`
-					IsDefault              bool    `json:"isDefault"`
-					DefaultReasoningEffort *string `json:"defaultReasoningEffort"`
-				} `json:"data"`
-			}
-			_ = json.Unmarshal(rawList, &parsed)
-			models := make([]map[string]any, 0, len(parsed.Data))
-			for _, m := range parsed.Data {
-				id := m.ID
-				if id == "" {
-					id = m.Model
-				}
-				disp := m.DisplayName
-				if disp == "" {
-					disp = id
-				}
-				models = append(models, map[string]any{
-					"id":             id,
-					"display_name":   disp,
-					"is_default":     m.IsDefault,
-					"default_effort": m.DefaultReasoningEffort,
-				})
 			}
 			_, pid, ua := client.StatusInfo()
 			appOut = map[string]any{
@@ -2156,7 +2869,7 @@ func (s *Server) handleCodexStatus(ctx context.Context, req mcpgolib.CallToolReq
 				"user_agent":           ua,
 				"idle_ttl_sec":         int(config.GetIdleTTL().Seconds()),
 				"max_concurrent_turns": config.GetMaxConcurrentTurns(),
-				"models":               models,
+				"models":               modelsOut,
 			}
 		}()
 		go func() {
@@ -2198,6 +2911,7 @@ func (s *Server) handleCodexStatus(ctx context.Context, req mcpgolib.CallToolReq
 		item := map[string]any{
 			"session_id":       t.ThreadID,
 			"turn_id":          t.GetActiveTurnID(),
+			"status":           t.GetStatus(),
 			"tool":             t.Tool,
 			"cwd":              t.CWD,
 			"gateway":          t.Gateway,
@@ -2213,6 +2927,9 @@ func (s *Server) handleCodexStatus(ctx context.Context, req mcpgolib.CallToolReq
 		}
 		if ac, ok := payload["active_cmd"]; ok {
 			item["active_cmd"] = ac
+		}
+		if pr, ok := payload["pending_requests"]; ok {
+			item["pending_requests"] = pr
 		}
 		activeTurns = append(activeTurns, item)
 	}
@@ -2256,6 +2973,16 @@ func (s *Server) handleCodexStatus(ctx context.Context, req mcpgolib.CallToolReq
 			"magpie_key_present":   config.ReadMagpieAPIKey() != "",
 		},
 		"gateways": gateways,
+	}
+	if includeThreads {
+		if threadsList == nil {
+			threadsList = []map[string]any{}
+		}
+		status["threads"] = threadsList
+		status["next_cursor"] = nextCursor
+		if threadsErr != "" {
+			status["threads_error"] = config.RedactText(threadsErr)
+		}
 	}
 	return formatJSONToolResult(status, false), nil
 }
@@ -2301,13 +3028,15 @@ func (s *Server) buildServerTools() []mcpgoserver.ServerTool {
 	queueWaitDesc := fmt.Sprintf("Seconds to wait if all concurrency slots are full (0-120, default %d; 0 fails immediately).", config.GetQueueWaitSec())
 
 	execTool := mcpgolib.NewTool("codex_exec",
-		mcpgolib.WithDescription(fmt.Sprintf("Run a coding, debugging, refactoring, or research task via persistent native OpenAI `codex app-server` (zero cold-start, dynamic cwd across repos/worktrees, native harness/AGENTS.md/remote_compaction; default model=%s, effort=%s). Supports sync wait (default `on_timeout: \"detach\"`) or `background: true` / MCP Tasks. Returns `session_id` for multi-turn `codex_resume`.", defaultModel, defaultEffort)),
+		mcpgolib.WithDescription(fmt.Sprintf("Run a coding, debugging, refactoring, or research task via persistent native OpenAI `codex app-server` (zero cold-start, dynamic cwd across repos/worktrees, native harness/AGENTS.md/remote_compaction; default model=%s, effort=%s). Supports structured JSON output (`output_schema`), interactive approvals (`approval_policy`), sync wait (default `on_timeout: \"detach\"`), or `background: true` / MCP Tasks. Returns `session_id` for multi-turn `codex_resume` or `codex_control(action=\"fork\")`.", defaultModel, defaultEffort)),
 		mcpgolib.WithTaskSupport(mcpgolib.TaskSupportOptional),
 		mcpgolib.WithString("prompt", mcpgolib.Required(), mcpgolib.Description("Self-contained instructions for Codex.")),
 		mcpgolib.WithString("cwd", mcpgolib.Description("Absolute path to the target project or git worktree directory (dynamically loaded per thread; defaults to current directory).")),
 		mcpgolib.WithString("model", mcpgolib.Description(fmt.Sprintf("Optional model override (live default from ~/.codex/config.toml: %q; call `codex_status(detail=\"models\")` to discover available models).", defaultModel))),
 		mcpgolib.WithString("reasoning_effort", mcpgolib.Enum("low", "medium", "high", "xhigh"), mcpgolib.Description(fmt.Sprintf("Optional reasoning effort override (live default: %q).", defaultEffort))),
 		mcpgolib.WithString("sandbox", mcpgolib.Enum("read-only", "workspace-write", "danger-full-access"), mcpgolib.Description("Sandbox policy for shell commands (default: \"workspace-write\"; use \"read-only\" for audits/analysis).")),
+		mcpgolib.WithString("approval_policy", mcpgolib.Enum("never", "on-request", "untrusted"), mcpgolib.Description("Command/file approval policy: \"never\" (default for autonomous runs), \"on-request\", or \"untrusted\". When paused for approval/input, answer via codex_control(action=\"respond\").")),
+		mcpgolib.WithObject("output_schema", mcpgolib.Description("Optional JSON Schema object forwarded to `turn/start` (`outputSchema`) to enforce structured JSON final output.")),
 		mcpgolib.WithString("gateway", mcpgolib.Enum("default", "magpie"), mcpgolib.Description("Gateway backend: \"default\" uses ~/.codex/config.toml provider; \"magpie\" routes through local Magpie gateway with dynamic model catalog.")),
 		mcpgolib.WithBoolean("background", mcpgolib.Description("When true, starts asynchronously and returns session_id for codex_control(poll) (or use MCP task augmentation via params.task).")),
 		mcpgolib.WithString("webhook_url", mcpgolib.Description("Optional HTTP(S) callback URL notified on turn completion (loopback allowed by default; other hosts require CODEX_MCP_WEBHOOK_ALLOW_HOSTS).")),
@@ -2321,13 +3050,15 @@ func (s *Server) buildServerTools() []mcpgoserver.ServerTool {
 	)
 
 	resumeTool := mcpgolib.NewTool("codex_resume",
-		mcpgolib.WithDescription("Continue a previous native Codex thread by `session_id` on the persistent `codex app-server` (preserving full thread context and remote compaction). Supports sync (default `on_timeout: \"detach\"`) or `background: true` / MCP Tasks."),
+		mcpgolib.WithDescription("Continue a previous native Codex thread by `session_id` on the persistent `codex app-server` (preserving full thread context, `approval_policy`, and remote compaction). Supports `output_schema`, sync (default `on_timeout: \"detach\"`), or `background: true` / MCP Tasks."),
 		mcpgolib.WithTaskSupport(mcpgolib.TaskSupportOptional),
-		mcpgolib.WithString("session_id", mcpgolib.Required(), mcpgolib.Description("Thread ID returned by a prior codex_exec or codex_review call.")),
+		mcpgolib.WithString("session_id", mcpgolib.Required(), mcpgolib.Description("Thread ID returned by a prior codex_exec, codex_review, or codex_control(action=\"fork\") call.")),
 		mcpgolib.WithString("prompt", mcpgolib.Required(), mcpgolib.Description("Follow-up instruction for the resumed Codex thread.")),
 		mcpgolib.WithString("cwd", mcpgolib.Description("Working directory (should match the original repo/worktree).")),
 		mcpgolib.WithString("model", mcpgolib.Description(fmt.Sprintf("Optional model override (live default: %q).", defaultModel))),
 		mcpgolib.WithString("reasoning_effort", mcpgolib.Enum("low", "medium", "high", "xhigh")),
+		mcpgolib.WithString("approval_policy", mcpgolib.Enum("never", "on-request", "untrusted"), mcpgolib.Description("Optional approval policy override (inherits prior thread policy if omitted, defaulting to \"never\").")),
+		mcpgolib.WithObject("output_schema", mcpgolib.Description("Optional JSON Schema object forwarded to `turn/start` (`outputSchema`) to enforce structured JSON final output.")),
 		mcpgolib.WithString("gateway", mcpgolib.Enum("default", "magpie")),
 		mcpgolib.WithBoolean("background"),
 		mcpgolib.WithString("webhook_url"),
@@ -2341,7 +3072,7 @@ func (s *Server) buildServerTools() []mcpgoserver.ServerTool {
 	)
 
 	reviewTool := mcpgolib.NewTool("codex_review",
-		mcpgolib.WithDescription(fmt.Sprintf("Run a read-only native Codex code review via `codex app-server` `review/start` (live default model=%s) against uncommitted changes, a base branch, a commit SHA, or custom instructions (can combine `prompt` with `base`, `commit`, or `uncommitted: true`). Uses reserved review fast-lane slots and enforces a server-side per-cwd review round limit (check `round_budget` in response). Supports sync or `background: true` / MCP Tasks.", defaultModel)),
+		mcpgolib.WithDescription(fmt.Sprintf("Run a read-only native Codex code review via `codex app-server` `review/start` (live default model=%s) against uncommitted changes, a base branch, a commit SHA, or custom instructions (can combine `prompt` with `base`, `commit`, or `uncommitted: true`, and enable `adversarial: true` to challenge assumptions/concurrency/security boundaries). Uses reserved review fast-lane slots and enforces a server-side per-cwd review round limit (check `round_budget` in response). Supports sync or `background: true` / MCP Tasks.", defaultModel)),
 		mcpgolib.WithReadOnlyHintAnnotation(true),
 		mcpgolib.WithDestructiveHintAnnotation(false),
 		mcpgolib.WithTaskSupport(mcpgolib.TaskSupportOptional),
@@ -2351,6 +3082,7 @@ func (s *Server) buildServerTools() []mcpgoserver.ServerTool {
 		mcpgolib.WithString("commit", mcpgolib.Description("Review changes introduced by this commit SHA (can combine with prompt).")),
 		mcpgolib.WithString("title", mcpgolib.Description("Optional commit/review title.")),
 		mcpgolib.WithString("prompt", mcpgolib.Description("Optional custom review instructions / checklist (combinable with base, commit, or uncommitted: true).")),
+		mcpgolib.WithBoolean("adversarial", mcpgolib.Description("When true, challenges core architectural assumptions, concurrency/failure modes, security boundaries, and unnecessary complexity; reports only concrete evidence-backed P0/P1 findings and concise P2 notes (default false).")),
 		mcpgolib.WithString("model", mcpgolib.Description(fmt.Sprintf("Optional model override (live default: %q).", defaultModel))),
 		mcpgolib.WithString("reasoning_effort", mcpgolib.Enum("low", "medium", "high", "xhigh")),
 		mcpgolib.WithString("gateway", mcpgolib.Enum("default", "magpie")),
@@ -2365,13 +3097,28 @@ func (s *Server) buildServerTools() []mcpgoserver.ServerTool {
 	)
 
 	controlTool := mcpgolib.NewTool("codex_control",
-		mcpgolib.WithDescription("Use `poll` for ultra-compact progress or results (supports single `session_id` or batch `session_ids` with `wait_mode: \"any\" | \"all\"`, disk recovery with orphan detection, and incremental `since_cursor` / `since_cursors`; recommend `wait_sec: 180`), `steer` to guide a running turn, `interrupt` to stop it, or `compact` to compress the thread. Sending `notifications/cancelled` for a poll with `wait_sec` ends only the wait (`poll_cancelled: true`)."),
-		mcpgolib.WithString("action", mcpgolib.Required(), mcpgolib.Enum("poll", "steer", "interrupt", "compact"), mcpgolib.Description("Lifecycle action to perform.")),
-		mcpgolib.WithString("session_id", mcpgolib.Description("Thread ID returned by codex_exec / codex_review (required unless action=\"poll\" with session_ids).")),
+		mcpgolib.WithDescription("Lifecycle & interactive bridge for Codex threads: `poll` (compact liveness/results, wakes immediately on `waitingForInput`, single `session_id` or batch `session_ids` with `wait_mode: \"any\" | \"all\"`, disk recovery with orphan detection, and incremental `since_cursor` / `since_cursors`; recommend `wait_sec: 180`), `respond` (answer pending command/file-change approvals or user-input questions), `fork` (branch an existing thread via `thread/fork`, optionally starting a turn with `prompt`), `steer` (guide a running turn), `interrupt` (stop it), or `compact` (compress the thread)."),
+		mcpgolib.WithString("action", mcpgolib.Required(), mcpgolib.Enum("poll", "steer", "interrupt", "compact", "respond", "fork"), mcpgolib.Description("Lifecycle action to perform.")),
+		mcpgolib.WithString("session_id", mcpgolib.Description("Thread ID returned by codex_exec / codex_review / fork (required unless action=\"poll\" with session_ids).")),
 		mcpgolib.WithArray("session_ids", mcpgolib.WithStringItems(), mcpgolib.MinItems(1), mcpgolib.MaxItems(maxBatchPollSessions), mcpgolib.Description("Batch poll 1-16 session IDs in a single call when action=\"poll\".")),
 		mcpgolib.WithString("wait_mode", mcpgolib.Enum("any", "all"), mcpgolib.Description("Batch poll wait mode when session_ids and wait_sec are provided: \"any\" (default) or \"all\".")),
 		mcpgolib.WithString("turn_id", mcpgolib.Description("Optional explicit active turn ID for steer/interrupt.")),
-		mcpgolib.WithString("prompt", mcpgolib.Description("Steering instruction (required when action=\"steer\").")),
+		mcpgolib.WithString("request_id", mcpgolib.Description("Pending server request ID to answer when action=\"respond\" (optional if exactly 1 request is pending on session_id).")),
+		mcpgolib.WithString("decision", mcpgolib.Enum("accept", "acceptForSession", "decline", "cancel"), mcpgolib.Description("Approval decision when action=\"respond\" for command or file-change approvals.")),
+		mcpgolib.WithObject("answers", mcpgolib.Description("Question answers map when action=\"respond\" for `user_input` requests (accepts `{qid: \"str\"}`, `{qid: [\"a\"]}`, or `{qid: {answers: [\"a\"]}}`).")),
+		mcpgolib.WithString("prompt", mcpgolib.Description("Steering instruction (required when action=\"steer\") or optional initial prompt to start immediately on a forked thread (when action=\"fork\").")),
+		mcpgolib.WithString("cwd", mcpgolib.Description("Optional working directory override when action=\"fork\".")),
+		mcpgolib.WithString("model", mcpgolib.Description("Optional model override when action=\"fork\".")),
+		mcpgolib.WithString("reasoning_effort", mcpgolib.Enum("low", "medium", "high", "xhigh"), mcpgolib.Description("Optional reasoning effort override when action=\"fork\".")),
+		mcpgolib.WithString("sandbox", mcpgolib.Enum("read-only", "workspace-write", "danger-full-access"), mcpgolib.Description("Optional sandbox policy override when action=\"fork\".")),
+		mcpgolib.WithString("approval_policy", mcpgolib.Enum("never", "on-request", "untrusted"), mcpgolib.Description("Optional approval policy override when action=\"fork\".")),
+		mcpgolib.WithObject("output_schema", mcpgolib.Description("Optional JSON Schema object forwarded to `turn/start` when action=\"fork\" with `prompt`.")),
+		mcpgolib.WithBoolean("background", mcpgolib.Description("When true with action=\"fork\" and `prompt`, starts the forked turn asynchronously.")),
+		mcpgolib.WithNumber("timeout_sec", mcpgolib.Description("Synchronous wait timeout in seconds when action=\"fork\" with `prompt`.")),
+		mcpgolib.WithString("on_timeout", mcpgolib.Enum("detach", "interrupt"), mcpgolib.Description("Behavior on sync timeout when action=\"fork\" with `prompt`.")),
+		mcpgolib.WithNumber("queue_wait_sec", mcpgolib.Description(queueWaitDesc)),
+		mcpgolib.WithString("webhook_url", mcpgolib.Description("Optional completion webhook URL when action=\"fork\" with `prompt`.")),
+		mcpgolib.WithBoolean("force", mcpgolib.Description("Only set true when the user explicitly authorizes exceeding the per-cwd exec round limit on action=\"fork\" with `prompt`.")),
 		mcpgolib.WithNumber("wait_sec", mcpgolib.Description("Long-poll wait in seconds (1-300; recommend 180) when action=\"poll\" and turn(s) are still inProgress.")),
 		mcpgolib.WithNumber("since_cursor", mcpgolib.Description("Optional `events_cursor` from a previous poll; returns only newer events (`seq > since_cursor`).")),
 		mcpgolib.WithObject("since_cursors", mcpgolib.AdditionalProperties(map[string]any{"type": "number"}), mcpgolib.Description("Optional per-session `events_cursor` map (`{session_id: cursor}`) for batch poll.")),
@@ -2382,12 +3129,14 @@ func (s *Server) buildServerTools() []mcpgoserver.ServerTool {
 	)
 
 	statusTool := mcpgolib.NewTool("codex_status",
-		mcpgolib.WithDescription("Inspect Codex CLI version, daemon/app-server state, concurrency slot breakdown, config defaults, active_turns recovery list (optionally filtered by `cwd` prefix), and (with detail=\"models\"|\"full\") model catalogs. Defaults to lightweight detail=\"summary\" without cold-spawning app-server."),
+		mcpgolib.WithDescription("Inspect Codex CLI version, daemon/app-server state, concurrency slot breakdown, config defaults, active_turns recovery list (optionally filtered by `cwd` prefix), recent native threads (`detail=\"threads\"`), and model catalogs (`detail=\"models\"` or `\"full\"`). Defaults to lightweight `detail=\"summary\"` without cold-spawning app-server."),
 		mcpgolib.WithReadOnlyHintAnnotation(true),
 		mcpgolib.WithDestructiveHintAnnotation(false),
 		mcpgolib.WithIdempotentHintAnnotation(true),
-		mcpgolib.WithString("detail", mcpgolib.Enum("summary", "models", "full"), mcpgolib.Description("Detail level: \"summary\" (default, fast, no cold-spawn), \"models\" or \"full\" (includes gateway and app-server model lists).")),
-		mcpgolib.WithString("cwd", mcpgolib.Description("Optional working directory prefix filter for `active_turns`.")),
+		mcpgolib.WithString("detail", mcpgolib.Enum("summary", "models", "threads", "full"), mcpgolib.Description("Detail level: \"summary\" (default, fast, no cold-spawn), \"models\" (gateway & app-server model lists), \"threads\" (recent native threads via thread/list), or \"full\" (models + threads).")),
+		mcpgolib.WithString("cwd", mcpgolib.Description("Optional working directory prefix filter for `active_turns` and `thread/list`.")),
+		mcpgolib.WithNumber("limit", mcpgolib.Description("Max threads to return when detail=\"threads\" or \"full\" (1-50, default 15).")),
+		mcpgolib.WithString("search", mcpgolib.Description("Optional search term forwarded to `thread/list` (`searchTerm`) when detail=\"threads\" or \"full\".")),
 		mcpgolib.WithBoolean("force_refresh", mcpgolib.Description("Bypass the TTL catalog cache and force a fresh fetch from gateways (implies full detail).")),
 	)
 

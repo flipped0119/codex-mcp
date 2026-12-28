@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,18 +20,37 @@ import (
 	"time"
 )
 
-type rpcReq struct {
-	ID     *int64          `json:"id"`
+type rpcMsg struct {
+	ID     json.RawMessage `json:"id"`
 	Method string          `json:"method"`
 	Params json.RawMessage `json:"params"`
+	Result json.RawMessage `json:"result"`
+	Error  *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+type clientRPCResp struct {
+	Result json.RawMessage
+	ErrCode int
+	ErrMsg  string
 }
 
 type threadState struct {
-	ID      string
-	CWD     string
-	Model   string
-	Effort  string
-	Sandbox string
+	ID             string
+	ParentID       string
+	CWD            string
+	Model          string
+	Effort         string
+	Sandbox        string
+	ApprovalPolicy string
+	Title          string
+	Source         string
+	Originator     string
+	UpdatedAt      time.Time
+	UpdatedSeq     int64
+	TokensUsed     int
 }
 
 type activeTurn struct {
@@ -54,21 +74,24 @@ func (a *activeTurn) finish() {
 }
 
 var (
-	writeMu     sync.Mutex
-	stateMu     sync.Mutex
-	threads     = make(map[string]*threadState)
-	activeTurns = make(map[string]*activeTurn)
-	seqCounter  atomic.Int64
-	noMCPFlag   bool
+	writeMu            sync.Mutex
+	stateMu            sync.Mutex
+	threads            = make(map[string]*threadState)
+	activeTurns        = make(map[string]*activeTurn)
+	pendingClientResps = make(map[string]chan clientRPCResp)
+	seqCounter         atomic.Int64
+	serverReqSeq       atomic.Int64
+	noMCPFlag          bool
 )
 
 var (
-	reSlow       = regexp.MustCompile(`\[SLOW:(\d+)\]`)
-	reWaitFile   = regexp.MustCompile(`\[WAIT_FILE:([^\]]+)\]`)
-	reSignalFile = regexp.MustCompile(`\[SIGNAL_FILE:([^\]]+)\]`)
-	reCreateFile = regexp.MustCompile(`\[CREATE_FILE:([^\]]+)\]`)
-	reModifyFile = regexp.MustCompile(`\[MODIFY_FILE:([^\]]+)\]`)
-	reDupError   = regexp.MustCompile(`\[DUP_ERROR:([^\]]+)\]`)
+	reSlow             = regexp.MustCompile(`\[SLOW:(\d+)\]`)
+	reWaitFile         = regexp.MustCompile(`\[WAIT_FILE:([^\]]+)\]`)
+	reSignalFile       = regexp.MustCompile(`\[SIGNAL_FILE:([^\]]+)\]`)
+	reCreateFile       = regexp.MustCompile(`\[CREATE_FILE:([^\]]+)\]`)
+	reModifyFile       = regexp.MustCompile(`\[MODIFY_FILE:([^\]]+)\]`)
+	reDupError         = regexp.MustCompile(`\[DUP_ERROR:([^\]]+)\]`)
+	reApproveCmdCustom = regexp.MustCompile(`\[APPROVE_CMD:([^\]]+)\]`)
 )
 
 func sendJSON(v any) {
@@ -104,6 +127,51 @@ func sendNotif(method string, params any) {
 		"method": method,
 		"params": params,
 	})
+}
+
+func normalizeIDKey(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		return "s:" + s
+	}
+	var n int64
+	if json.Unmarshal(trimmed, &n) == nil {
+		return fmt.Sprintf("n:%d", n)
+	}
+	return "r:" + string(trimmed)
+}
+
+func sendServerRequest(method string, params any, cancelCh <-chan struct{}) (clientRPCResp, bool) {
+	idStr := fmt.Sprintf("srv-%d", serverReqSeq.Add(1))
+	idKey := "s:" + idStr
+	ch := make(chan clientRPCResp, 1)
+
+	stateMu.Lock()
+	pendingClientResps[idKey] = ch
+	stateMu.Unlock()
+
+	defer func() {
+		stateMu.Lock()
+		delete(pendingClientResps, idKey)
+		stateMu.Unlock()
+	}()
+
+	sendJSON(map[string]any{
+		"id":     idStr,
+		"method": method,
+		"params": params,
+	})
+
+	select {
+	case resp := <-ch:
+		return resp, false
+	case <-cancelCh:
+		return clientRPCResp{}, true
+	}
 }
 
 func extractPrompt(rawInput []any) string {
@@ -190,9 +258,28 @@ func main() {
 		line, err := reader.ReadBytes('\n')
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) > 0 {
-			var req rpcReq
-			if json.Unmarshal(trimmed, &req) == nil {
-				handleRPC(&req)
+			var msg rpcMsg
+			if json.Unmarshal(trimmed, &msg) == nil {
+				if msg.Method == "" {
+					if key := normalizeIDKey(msg.ID); key != "" {
+						stateMu.Lock()
+						ch := pendingClientResps[key]
+						stateMu.Unlock()
+						if ch != nil {
+							resp := clientRPCResp{Result: msg.Result}
+							if msg.Error != nil {
+								resp.ErrCode = msg.Error.Code
+								resp.ErrMsg = msg.Error.Message
+							}
+							select {
+							case ch <- resp:
+							default:
+							}
+						}
+					}
+				} else {
+					handleRPC(&msg)
+				}
 			}
 		}
 		if err != nil {
@@ -201,11 +288,15 @@ func main() {
 	}
 }
 
-func handleRPC(req *rpcReq) {
-	if req.ID == nil {
+func handleRPC(req *rpcMsg) {
+	idTrim := bytes.TrimSpace(req.ID)
+	if len(idTrim) == 0 || bytes.Equal(idTrim, []byte("null")) {
 		return
 	}
-	id := *req.ID
+	var id int64
+	if err := json.Unmarshal(idTrim, &id); err != nil {
+		return
+	}
 	var params map[string]any
 	if len(req.Params) > 0 {
 		_ = json.Unmarshal(req.Params, &params)
@@ -217,7 +308,7 @@ func handleRPC(req *rpcReq) {
 	switch req.Method {
 	case "initialize":
 		sendResp(id, map[string]any{
-			"userAgent": fmt.Sprintf("codex-fake/3.0.0 nomcp=%v pid=%d", noMCPFlag, os.Getpid()),
+			"userAgent": fmt.Sprintf("codex-fake/3.2.0 nomcp=%v pid=%d", noMCPFlag, os.Getpid()),
 		})
 
 	case "model/list":
@@ -239,13 +330,18 @@ func handleRPC(req *rpcReq) {
 		})
 
 	case "thread/start":
-		tid := fmt.Sprintf("thr-%d-%d", os.Getpid(), seqCounter.Add(1))
+		seq := seqCounter.Add(1)
+		tid := fmt.Sprintf("thr-%d-%d", os.Getpid(), seq)
 		cwd, _ := params["cwd"].(string)
 		model, _ := params["model"].(string)
 		if model == "" {
 			model = "gpt-5.4"
 		}
 		sandbox, _ := params["sandbox"].(string)
+		approvalPolicy, _ := params["approvalPolicy"].(string)
+		if approvalPolicy == "" {
+			approvalPolicy = "never"
+		}
 		effort := "medium"
 		if cfg, ok := params["config"].(map[string]any); ok {
 			if e, ok := cfg["model_reasoning_effort"].(string); ok && e != "" {
@@ -254,11 +350,16 @@ func handleRPC(req *rpcReq) {
 		}
 		stateMu.Lock()
 		threads[tid] = &threadState{
-			ID:      tid,
-			CWD:     cwd,
-			Model:   model,
-			Effort:  effort,
-			Sandbox: sandbox,
+			ID:             tid,
+			CWD:            cwd,
+			Model:          model,
+			Effort:         effort,
+			Sandbox:        sandbox,
+			ApprovalPolicy: approvalPolicy,
+			Source:         "app-server",
+			Originator:     "codex-mcp",
+			UpdatedAt:      time.Now().UTC(),
+			UpdatedSeq:     seq,
 		}
 		stateMu.Unlock()
 		sendResp(id, map[string]any{
@@ -271,10 +372,24 @@ func handleRPC(req *rpcReq) {
 		tid, _ := params["threadId"].(string)
 		cwd, _ := params["cwd"].(string)
 		model, _ := params["model"].(string)
+		approvalPolicy, _ := params["approvalPolicy"].(string)
+		seq := seqCounter.Add(1)
 		stateMu.Lock()
 		ts := threads[tid]
 		if ts == nil {
-			ts = &threadState{ID: tid, CWD: cwd, Model: "gpt-5.4", Effort: "medium"}
+			ap := approvalPolicy
+			if ap == "" {
+				ap = "never"
+			}
+			ts = &threadState{
+				ID:             tid,
+				CWD:            cwd,
+				Model:          "gpt-5.4",
+				Effort:         "medium",
+				ApprovalPolicy: ap,
+				Source:         "app-server",
+				Originator:     "codex-mcp",
+			}
 			threads[tid] = ts
 		}
 		if cwd != "" {
@@ -283,12 +398,141 @@ func handleRPC(req *rpcReq) {
 		if model != "" {
 			ts.Model = model
 		}
+		if approvalPolicy != "" {
+			ts.ApprovalPolicy = approvalPolicy
+		}
+		ts.UpdatedAt = time.Now().UTC()
+		ts.UpdatedSeq = seq
 		resModel := ts.Model
 		resEffort := ts.Effort
 		stateMu.Unlock()
 		sendResp(id, map[string]any{
 			"model":           resModel,
 			"reasoningEffort": resEffort,
+		})
+
+	case "thread/fork":
+		parentID, _ := params["threadId"].(string)
+		cwd, _ := params["cwd"].(string)
+		model, _ := params["model"].(string)
+		sandbox, _ := params["sandbox"].(string)
+		approvalPolicy, _ := params["approvalPolicy"].(string)
+		seq := seqCounter.Add(1)
+		newID := fmt.Sprintf("thr-fork-%d-%d", os.Getpid(), seq)
+
+		stateMu.Lock()
+		parent := threads[parentID]
+		resCWD := cwd
+		resModel := model
+		resEffort := "medium"
+		resSandbox := sandbox
+		resApproval := approvalPolicy
+		resTitle := ""
+		if parent != nil {
+			if resCWD == "" {
+				resCWD = parent.CWD
+			}
+			if resModel == "" {
+				resModel = parent.Model
+			}
+			if parent.Effort != "" {
+				resEffort = parent.Effort
+			}
+			if resSandbox == "" {
+				resSandbox = parent.Sandbox
+			}
+			if resApproval == "" {
+				resApproval = parent.ApprovalPolicy
+			}
+			resTitle = parent.Title
+		}
+		if resModel == "" {
+			resModel = "gpt-5.4"
+		}
+		if resApproval == "" {
+			resApproval = "never"
+		}
+		threads[newID] = &threadState{
+			ID:             newID,
+			ParentID:       parentID,
+			CWD:            resCWD,
+			Model:          resModel,
+			Effort:         resEffort,
+			Sandbox:        resSandbox,
+			ApprovalPolicy: resApproval,
+			Title:          resTitle,
+			Source:         "fork",
+			Originator:     "codex-mcp",
+			UpdatedAt:      time.Now().UTC(),
+			UpdatedSeq:     seq,
+		}
+		stateMu.Unlock()
+
+		sendResp(id, map[string]any{
+			"thread": map[string]any{
+				"id":  newID,
+				"cwd": resCWD,
+			},
+			"cwd":             resCWD,
+			"model":           resModel,
+			"reasoningEffort": resEffort,
+		})
+
+	case "thread/list":
+		limit := 15
+		if rawLim, ok := params["limit"].(float64); ok && rawLim >= 1 {
+			limit = int(rawLim)
+		}
+		cwdFilter, _ := params["cwd"].(string)
+		searchTerm, _ := params["searchTerm"].(string)
+		searchLower := strings.ToLower(strings.TrimSpace(searchTerm))
+
+		stateMu.Lock()
+		all := make([]*threadState, 0, len(threads))
+		for _, ts := range threads {
+			if cwdFilter != "" && ts.CWD != cwdFilter && !strings.HasPrefix(ts.CWD, cwdFilter+string(filepath.Separator)) {
+				continue
+			}
+			if searchLower != "" {
+				hay := strings.ToLower(ts.ID + " " + ts.Title + " " + ts.CWD + " " + ts.Model)
+				if !strings.Contains(hay, searchLower) {
+					continue
+				}
+			}
+			cp := *ts
+			all = append(all, &cp)
+		}
+		stateMu.Unlock()
+
+		sort.Slice(all, func(i, j int) bool {
+			if !all[i].UpdatedAt.Equal(all[j].UpdatedAt) {
+				return all[i].UpdatedAt.After(all[j].UpdatedAt)
+			}
+			return all[i].UpdatedSeq > all[j].UpdatedSeq
+		})
+
+		var nextCursor any
+		if len(all) > limit {
+			nextCursor = all[limit].ID
+			all = all[:limit]
+		}
+		data := make([]map[string]any, 0, len(all))
+		for _, ts := range all {
+			data = append(data, map[string]any{
+				"id":              ts.ID,
+				"cwd":             ts.CWD,
+				"model":           ts.Model,
+				"reasoningEffort": ts.Effort,
+				"source":          ts.Source,
+				"originator":      ts.Originator,
+				"title":           ts.Title,
+				"updatedAt":       ts.UpdatedAt.Format(time.RFC3339Nano),
+				"tokensUsed":      ts.TokensUsed,
+			})
+		}
+		sendResp(id, map[string]any{
+			"data":       data,
+			"nextCursor": nextCursor,
 		})
 
 	case "thread/compact/start":
@@ -302,9 +546,12 @@ func handleRPC(req *rpcReq) {
 		tid, _ := params["threadId"].(string)
 		cwd, _ := params["cwd"].(string)
 		model, _ := params["model"].(string)
+		approvalPolicy, _ := params["approvalPolicy"].(string)
+		outputSchema, _ := params["outputSchema"].(map[string]any)
 		rawInput, _ := params["input"].([]any)
 		prompt := extractPrompt(rawInput)
 
+		seq := seqCounter.Add(1)
 		stateMu.Lock()
 		ts := threads[tid]
 		if ts != nil {
@@ -314,8 +561,22 @@ func handleRPC(req *rpcReq) {
 			if model == "" {
 				model = ts.Model
 			}
+			if approvalPolicy != "" {
+				ts.ApprovalPolicy = approvalPolicy
+			} else {
+				approvalPolicy = ts.ApprovalPolicy
+			}
+			if ts.Title == "" && prompt != "" {
+				ts.Title = prompt
+			}
+			ts.UpdatedAt = time.Now().UTC()
+			ts.UpdatedSeq = seq
+			ts.TokensUsed += len(prompt) + 10
 		}
-		turnID := fmt.Sprintf("turn-%d", seqCounter.Add(1))
+		if approvalPolicy == "" {
+			approvalPolicy = "never"
+		}
+		turnID := fmt.Sprintf("turn-%d", seq)
 		at := &activeTurn{
 			threadID:     tid,
 			outerTurnID:  turnID,
@@ -329,7 +590,7 @@ func handleRPC(req *rpcReq) {
 		sendResp(id, map[string]any{
 			"turn": map[string]any{"id": turnID},
 		})
-		go runTurn(at, cwd, model, prompt)
+		go runTurn(at, cwd, model, approvalPolicy, outputSchema, prompt)
 
 	case "review/start":
 		tid, _ := params["threadId"].(string)
@@ -421,7 +682,7 @@ func clearActiveTurn(at *activeTurn) {
 	stateMu.Unlock()
 }
 
-func runTurn(at *activeTurn, cwd, model, prompt string) {
+func runTurn(at *activeTurn, cwd, model, approvalPolicy string, outputSchema map[string]any, prompt string) {
 	defer clearActiveTurn(at)
 
 	tid := at.threadID
@@ -528,6 +789,229 @@ func runTurn(at *activeTurn, cwd, model, prompt string) {
 		return
 	}
 
+	var interactionNotes []string
+	extractDecision := func(resp clientRPCResp) string {
+		if resp.ErrCode != 0 {
+			return fmt.Sprintf("err:%d", resp.ErrCode)
+		}
+		var body struct {
+			Decision string `json:"decision"`
+		}
+		_ = json.Unmarshal(resp.Result, &body)
+		return body.Decision
+	}
+	extractLegacyReviewDecision := func(resp clientRPCResp) string {
+		if resp.ErrCode != 0 {
+			return fmt.Sprintf("err:%d", resp.ErrCode)
+		}
+		var body struct {
+			Decision any `json:"decision"`
+		}
+		if err := json.Unmarshal(resp.Result, &body); err != nil {
+			return "invalid_json"
+		}
+		switch d := body.Decision.(type) {
+		case string:
+			switch d {
+			case "approved", "approved_for_session", "abort", "timed_out":
+				return d
+			default:
+				return "invalid_review_decision:" + d
+			}
+		case map[string]any:
+			if denied, ok := d["denied"].(map[string]any); ok {
+				if rej, ok := denied["rejection"].(string); ok {
+					return "denied:" + rej
+				}
+			}
+			return "invalid_review_decision_obj"
+		default:
+			return "invalid_review_decision_type"
+		}
+	}
+
+	if strings.Contains(prompt, "[APPROVE_CMD]") || reApproveCmdCustom.MatchString(prompt) {
+		cmdStr := "echo approved-cmd"
+		reasonStr := "Confirm shell command"
+		if m := reApproveCmdCustom.FindStringSubmatch(prompt); len(m) == 2 {
+			cmdStr = m[1]
+			reasonStr = "Confirm command: " + m[1]
+		}
+		resp, cancelled := sendServerRequest("item/commandExecution/requestApproval", map[string]any{
+			"threadId": tid,
+			"turnId":   turnID,
+			"itemId":   "item-cmd-1",
+			"command":  cmdStr,
+			"cwd":      cwd,
+			"reason":   reasonStr,
+		}, at.cancelCh)
+		if cancelled {
+			sendNotif("turn/completed", map[string]any{
+				"threadId": tid,
+				"turn":     map[string]any{"id": turnID, "status": "interrupted"},
+			})
+			return
+		}
+		interactionNotes = append(interactionNotes, "approved_cmd="+extractDecision(resp))
+	}
+
+	if strings.Contains(prompt, "[APPROVE_FILE]") {
+		resp, cancelled := sendServerRequest("item/fileChange/requestApproval", map[string]any{
+			"threadId":  tid,
+			"turnId":    turnID,
+			"itemId":    "item-file-1",
+			"reason":    "Confirm file patch",
+			"grantRoot": cwd,
+		}, at.cancelCh)
+		if cancelled {
+			sendNotif("turn/completed", map[string]any{
+				"threadId": tid,
+				"turn":     map[string]any{"id": turnID, "status": "interrupted"},
+			})
+			return
+		}
+		interactionNotes = append(interactionNotes, "approved_file="+extractDecision(resp))
+	}
+
+	if strings.Contains(prompt, "[APPROVE_LEGACY_CMD]") {
+		resp, cancelled := sendServerRequest("execCommandApproval", map[string]any{
+			"conversationId": tid,
+			"turnId":         turnID,
+			"callId":         "call-legacy-1",
+			"command":        []string{"echo", "legacy-cmd"},
+			"cwd":            cwd,
+			"reason":         "Legacy command approval",
+		}, at.cancelCh)
+		if cancelled {
+			sendNotif("turn/completed", map[string]any{
+				"threadId": tid,
+				"turn":     map[string]any{"id": turnID, "status": "interrupted"},
+			})
+			return
+		}
+		interactionNotes = append(interactionNotes, "approved_legacy="+extractLegacyReviewDecision(resp))
+	}
+
+	if strings.Contains(prompt, "[APPROVE_LEGACY_PATCH]") {
+		resp, cancelled := sendServerRequest("applyPatchApproval", map[string]any{
+			"conversationId": tid,
+			"turnId":         turnID,
+			"callId":         "call-legacy-patch-1",
+			"grantRoot":      cwd,
+			"reason":         "Legacy patch approval",
+		}, at.cancelCh)
+		if cancelled {
+			sendNotif("turn/completed", map[string]any{
+				"threadId": tid,
+				"turn":     map[string]any{"id": turnID, "status": "interrupted"},
+			})
+			return
+		}
+		interactionNotes = append(interactionNotes, "approved_legacy_patch="+extractLegacyReviewDecision(resp))
+	}
+
+	if strings.Contains(prompt, "[AUTO_RESOLVE_REQ]") {
+		idStr := fmt.Sprintf("srv-%d", serverReqSeq.Add(1))
+		sendJSON(map[string]any{
+			"id":     idStr,
+			"method": "item/commandExecution/requestApproval",
+			"params": map[string]any{
+				"threadId": tid,
+				"turnId":   turnID,
+				"itemId":   "item-autoresolve-1",
+				"command":  "echo auto-resolved",
+				"cwd":      cwd,
+				"reason":   "Auto-resolved by guardian",
+			},
+		})
+		time.Sleep(150 * time.Millisecond)
+		sendNotif("serverRequest/resolved", map[string]any{
+			"threadId":  tid,
+			"requestId": idStr,
+		})
+		time.Sleep(150 * time.Millisecond)
+		interactionNotes = append(interactionNotes, "auto_resolved="+idStr)
+	}
+
+	if strings.Contains(prompt, "[ASK_INPUT]") {
+		resp, cancelled := sendServerRequest("item/tool/requestUserInput", map[string]any{
+			"threadId": tid,
+			"turnId":   turnID,
+			"itemId":   "item-input-1",
+			"questions": []map[string]any{
+				{
+					"id":       "env",
+					"header":   "Environment",
+					"question": "Select deployment target",
+					"options": []map[string]any{
+						{"label": "staging", "description": "Staging cluster"},
+						{"label": "prod", "description": "Production cluster"},
+					},
+				},
+			},
+		}, at.cancelCh)
+		if cancelled {
+			sendNotif("turn/completed", map[string]any{
+				"threadId": tid,
+				"turn":     map[string]any{"id": turnID, "status": "interrupted"},
+			})
+			return
+		}
+		if resp.ErrCode != 0 {
+			interactionNotes = append(interactionNotes, fmt.Sprintf("user_input_err=%d", resp.ErrCode))
+		} else {
+			interactionNotes = append(interactionNotes, "user_input="+string(bytes.TrimSpace(resp.Result)))
+		}
+	}
+
+	if strings.Contains(prompt, "[TWO_APPROVALS]") {
+		var wg sync.WaitGroup
+		decisions := make([]string, 2)
+		var anyCancelled atomic.Bool
+		for idx := 0; idx < 2; idx++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				resp, cancelled := sendServerRequest("item/commandExecution/requestApproval", map[string]any{
+					"threadId": tid,
+					"turnId":   turnID,
+					"itemId":   fmt.Sprintf("item-multi-%d", i+1),
+					"command":  fmt.Sprintf("echo multi-%d", i+1),
+					"cwd":      cwd,
+					"reason":   fmt.Sprintf("Confirm command %d", i+1),
+				}, at.cancelCh)
+				if cancelled {
+					anyCancelled.Store(true)
+					return
+				}
+				decisions[i] = extractDecision(resp)
+			}(idx)
+		}
+		wg.Wait()
+		if anyCancelled.Load() {
+			sendNotif("turn/completed", map[string]any{
+				"threadId": tid,
+				"turn":     map[string]any{"id": turnID, "status": "interrupted"},
+			})
+			return
+		}
+		interactionNotes = append(interactionNotes, "two_approvals="+strings.Join(decisions, ","))
+	}
+
+	if strings.Contains(prompt, "[UNSUPPORTED_SERVER_REQ]") {
+		resp, cancelled := sendServerRequest("account/chatgptAuthTokens/refresh", map[string]any{
+			"threadId": tid,
+		}, at.cancelCh)
+		if cancelled {
+			sendNotif("turn/completed", map[string]any{
+				"threadId": tid,
+				"turn":     map[string]any{"id": turnID, "status": "interrupted"},
+			})
+			return
+		}
+		interactionNotes = append(interactionNotes, fmt.Sprintf("unsupported_err_code=%d", resp.ErrCode))
+	}
+
 	signalFileIfRequested(prompt)
 	if waitForDirectives(prompt, at) {
 		sendNotif("turn/completed", map[string]any{
@@ -544,8 +1028,30 @@ func runTurn(at *activeTurn, cwd, model, prompt string) {
 	steered := strings.Join(at.steered, "; ")
 	at.mu.Unlock()
 
-	answer := fmt.Sprintf("FAKE_OK pid=%d cwd=%s model=%s nomcp=%v steered=[%s] prompt=%s",
-		os.Getpid(), cwd, model, noMCPFlag, steered, prompt)
+	var answer string
+	if outputSchema != nil {
+		structured := map[string]any{
+			"ok":              true,
+			"schema_received": true,
+			"schema_type":     outputSchema["type"],
+			"approval_policy": approvalPolicy,
+			"cwd":             cwd,
+			"model":           model,
+			"prompt":          prompt,
+		}
+		if len(interactionNotes) > 0 {
+			structured["interactions"] = interactionNotes
+		}
+		rawAns, _ := json.Marshal(structured)
+		answer = string(rawAns)
+	} else {
+		extra := ""
+		if len(interactionNotes) > 0 {
+			extra = " " + strings.Join(interactionNotes, " ")
+		}
+		answer = fmt.Sprintf("FAKE_OK pid=%d cwd=%s model=%s nomcp=%v approvalPolicy=%s steered=[%s]%s prompt=%s",
+			os.Getpid(), cwd, model, noMCPFlag, approvalPolicy, steered, extra, prompt)
+	}
 
 	sendNotif("item/agentMessage/delta", map[string]any{
 		"threadId": tid,

@@ -77,7 +77,15 @@ func TestLiveCodexAppServer(t *testing.T) {
 			t.Fatalf("expected real codex app-server running=true, got %#v", appInfo)
 		}
 		models, _ := appInfo["models"].([]any)
-		t.Logf("standalone live probe OK: codex=%v app_server_pid=%v models=%d", status["codex_version"], appInfo["pid"], len(models))
+		thStatus, isErr := client.callTool("codex_status", map[string]any{"detail": "threads", "limit": 3})
+		if isErr {
+			t.Fatalf("live standalone codex_status(detail=threads) failed: %#v", thStatus)
+		}
+		threads, ok := thStatus["threads"].([]any)
+		if !ok {
+			t.Fatalf("expected threads slice in live codex_status(detail=threads), got %#v", thStatus)
+		}
+		t.Logf("standalone live probe OK: codex=%v app_server_pid=%v models=%d threads=%d", status["codex_version"], appInfo["pid"], len(models), len(threads))
 	})
 
 	t.Run("UnixSocketDaemon", func(t *testing.T) {

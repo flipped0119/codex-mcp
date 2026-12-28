@@ -66,6 +66,25 @@ type GitSummary struct {
 	DiffStat       *string  `json:"diff_stat"`
 }
 
+// PendingServerRequest represents a redacted server-initiated approval or user-input request.
+type PendingServerRequest struct {
+	RequestID string `json:"request_id"`
+	Kind      string `json:"kind"`
+	Method    string `json:"method"`
+	ItemID    string `json:"item_id,omitempty"`
+	Command   string `json:"command,omitempty"`
+	CWD       string `json:"cwd,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	GrantRoot string `json:"grant_root,omitempty"`
+	Questions any    `json:"questions,omitempty"`
+	CreatedAt string `json:"created_at,omitempty"`
+}
+
+// IsActiveStatus reports whether status represents an active (non-terminal) turn.
+func IsActiveStatus(status string) bool {
+	return status == "inProgress" || status == "waitingForInput"
+}
+
 type pendingCompletion struct {
 	status      string
 	completedAt time.Time
@@ -77,11 +96,13 @@ type TurnRecord struct {
 	mu sync.Mutex
 
 	ThreadID         string
+	ParentSessionID  string
 	TurnID           string
 	ActiveTurnID     string
 	Gateway          string
 	Tool             string
 	Sandbox          string
+	ApprovalPolicy   string
 	DisableNestedMCP bool
 	OwnerPID         int
 	AppServerPID     int
@@ -116,6 +137,7 @@ type TurnRecord struct {
 	Usage              any
 	CompactedCount     int
 	Errors             []string
+	PendingRequests    []*PendingServerRequest
 
 	ProgressToken   any
 	ProgressSeq     int
@@ -132,6 +154,7 @@ type TurnRecord struct {
 	PendingCompletion *pendingCompletion
 	DiskLatestFlushed bool
 
+	wakeCh   chan struct{}
 	DoneCh   chan struct{}
 	doneOnce sync.Once
 	onDone   func()
@@ -141,10 +164,12 @@ type TurnRecord struct {
 // TurnParams configures a newly created TurnRecord.
 type TurnParams struct {
 	ThreadID         string
+	ParentSessionID  string
 	TurnID           string
 	Gateway          string
 	Tool             string
 	Sandbox          string
+	ApprovalPolicy   string
 	DisableNestedMCP bool
 	AppServerPID     int
 	Model            string
@@ -287,11 +312,13 @@ func CreateTurnRecord(p TurnParams, onDone func()) *TurnRecord {
 	}
 	rec := &TurnRecord{
 		ThreadID:         p.ThreadID,
+		ParentSessionID:  p.ParentSessionID,
 		TurnID:           p.TurnID,
 		ActiveTurnID:     p.TurnID,
 		Gateway:          p.Gateway,
 		Tool:             tool,
 		Sandbox:          p.Sandbox,
+		ApprovalPolicy:   p.ApprovalPolicy,
 		DisableNestedMCP: p.DisableNestedMCP,
 		OwnerPID:         os.Getpid(),
 		AppServerPID:     p.AppServerPID,
@@ -310,11 +337,12 @@ func CreateTurnRecord(p TurnParams, onDone func()) *TurnRecord {
 		EventFile:        ndjsonPath,
 		ResultFile:       latestPath,
 		OnTaskUpdated:    p.OnTaskUpdated,
+		wakeCh:           make(chan struct{}),
 		DoneCh:           make(chan struct{}),
 		onDone:           onDone,
 	}
 
-	persistence.AppendDiskEvent(p.ThreadID, map[string]any{
+	startEvent := map[string]any{
 		"type":             "turn_started",
 		"turn_id":          p.TurnID,
 		"tool":             tool,
@@ -325,7 +353,14 @@ func CreateTurnRecord(p TurnParams, onDone func()) *TurnRecord {
 		"model":            p.Model,
 		"reasoning_effort": p.ReasoningEffort,
 		"cwd":              p.CWD,
-	})
+	}
+	if p.ParentSessionID != "" {
+		startEvent["parent_session_id"] = p.ParentSessionID
+	}
+	if p.ApprovalPolicy != "" {
+		startEvent["approval_policy"] = p.ApprovalPolicy
+	}
+	persistence.AppendDiskEvent(p.ThreadID, startEvent)
 	persistence.WriteDiskLatest(p.ThreadID, BuildTurnPayloadObject(rec, TurnPayloadOptions{
 		IsBackgroundStart: true,
 		Verbose:           true,
@@ -335,10 +370,10 @@ func CreateTurnRecord(p TurnParams, onDone func()) *TurnRecord {
 
 func (r *TurnRecord) closeDone() {
 	r.doneOnce.Do(func() {
-		close(r.DoneCh)
 		if r.onDone != nil {
 			r.onDone()
 		}
+		close(r.DoneCh)
 	})
 }
 
@@ -347,6 +382,38 @@ func (r *TurnRecord) GetStatus() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.Status
+}
+
+// IsActive reports whether the turn is currently active (inProgress or waitingForInput).
+func (r *TurnRecord) IsActive() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return IsActiveStatus(r.Status)
+}
+
+// StatusAndWakeCh atomically reads the current status and the broadcast wake channel
+// that will be closed on the next SignalWake().
+func (r *TurnRecord) StatusAndWakeCh() (string, <-chan struct{}) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.wakeCh == nil {
+		r.wakeCh = make(chan struct{})
+	}
+	return r.Status, r.wakeCh
+}
+
+// SignalWake broadcasts a non-terminal state transition (e.g. entering or leaving
+// waitingForInput) to all concurrent pollers and sync waiters.
+func (r *TurnRecord) SignalWake() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.wakeCh != nil {
+		close(r.wakeCh)
+	}
+	r.wakeCh = make(chan struct{})
+	r.mu.Unlock()
 }
 
 // IsFinalizing reports whether the turn is currently running post-completion finalization (e.g. git summary).
@@ -515,6 +582,81 @@ func (r *TurnRecord) PushRecentEvent(text string) {
 	}
 }
 
+// pushActiveRecentEvent records a progress event only if the turn is still active and not
+// finalizing/finalized, enqueuing the .ndjson append under r.mu so it never lands after turn_completed.
+func (r *TurnRecord) pushActiveRecentEvent(text string) {
+	if r == nil || strings.TrimSpace(text) == "" {
+		return
+	}
+	now := time.Now()
+	nowISO := now.UTC().Format(time.RFC3339Nano)
+
+	r.mu.Lock()
+	if r.Finalized || r.Finalizing || !IsActiveStatus(r.Status) {
+		r.mu.Unlock()
+		return
+	}
+	r.LastUpdatedAt = nowISO
+	r.LastActivityAt = now
+	r.TotalEventCount++
+	seq := r.TotalEventCount
+	r.RecentEvents = append(r.RecentEvents, RecentEvent{
+		Seq:   seq,
+		At:    nowISO,
+		Event: text,
+	})
+	if len(r.RecentEvents) > config.MaxRecentEvents {
+		r.RecentEvents = r.RecentEvents[len(r.RecentEvents)-config.MaxRecentEvents:]
+	}
+	onTaskUpdated := r.OnTaskUpdated
+	emitter := r.EmitProgress
+	token := r.ProgressToken
+	var progressSeq int
+	if emitter != nil && token != nil {
+		r.ProgressSeq++
+		progressSeq = r.ProgressSeq
+	}
+	threadID := r.ThreadID
+	turnID := r.TurnID
+	persistence.AppendDiskEvent(threadID, map[string]any{
+		"type":    "event",
+		"seq":     seq,
+		"turn_id": turnID,
+		"event":   text,
+	})
+	r.mu.Unlock()
+
+	if onTaskUpdated != nil {
+		onTaskUpdated(r, nowISO)
+	}
+	if emitter != nil && token != nil {
+		emitter(token, progressSeq, config.TruncateInline(config.RedactText(text), 300))
+	}
+}
+
+// persistNonTerminalSnapshot queues a serialized .latest.json update that evaluates
+// the snapshot inside the per-session persistence worker and skips writing if the
+// turn has finalized or been superseded by a newer turn on the same thread.
+func (r *TurnRecord) persistNonTerminalSnapshot() {
+	if r == nil {
+		return
+	}
+	threadID := r.ThreadID
+	persistence.WriteDiskLatestLazy(threadID, func() any {
+		r.mu.Lock()
+		skip := r.Finalized || r.Finalizing || !IsActiveStatus(r.Status)
+		mgr := r.mgr
+		r.mu.Unlock()
+		if skip {
+			return nil
+		}
+		if mgr != nil && mgr.GetLatestTurn(threadID) != r {
+			return nil
+		}
+		return BuildTurnPayloadObject(r, TurnPayloadOptions{Verbose: true})
+	})
+}
+
 func (r *TurnRecord) updateAnswerCharsLocked() {
 	n := utf8.RuneCountInString(r.ReviewText)
 	if m := utf8.RuneCountInString(r.LastAgentMessage); m > n {
@@ -571,6 +713,52 @@ func RecentEventSummary(rec *TurnRecord, limit int, sinceCursor *int, maxEventCh
 	return out
 }
 
+func redactAny(v any, secrets []string) any {
+	switch x := v.(type) {
+	case string:
+		return config.RedactText(x, secrets)
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = redactAny(item, secrets)
+		}
+		return out
+	case []string:
+		out := make([]string, len(x))
+		for i, item := range x {
+			out[i] = config.RedactText(item, secrets)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, item := range x {
+			out[k] = redactAny(item, secrets)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func redactPendingRequests(reqs []*PendingServerRequest, secrets []string) []*PendingServerRequest {
+	out := make([]*PendingServerRequest, 0, len(reqs))
+	for _, pr := range reqs {
+		if pr == nil {
+			continue
+		}
+		cp := *pr
+		cp.Command = config.RedactText(cp.Command, secrets)
+		cp.CWD = config.RedactText(cp.CWD, secrets)
+		cp.Reason = config.RedactText(cp.Reason, secrets)
+		cp.GrantRoot = config.RedactText(cp.GrantRoot, secrets)
+		if cp.Questions != nil {
+			cp.Questions = redactAny(cp.Questions, secrets)
+		}
+		out = append(out, &cp)
+	}
+	return out
+}
+
 // BuildTurnPayloadObject constructs the redacted JSON payload map for a turn.
 func BuildTurnPayloadObject(rec *TurnRecord, opts TurnPayloadOptions) map[string]any {
 	secrets := config.CollectSecretsToRedact()
@@ -578,7 +766,10 @@ func BuildTurnPayloadObject(rec *TurnRecord, opts TurnPayloadOptions) map[string
 	rec.mu.Lock()
 	status := rec.Status
 	isInProgress := status == "inProgress"
+	isWaitingForInput := status == "waitingForInput"
+	isActive := IsActiveStatus(status)
 	threadID := rec.ThreadID
+	parentSessionID := rec.ParentSessionID
 	turnID := rec.ActiveTurnID
 	if turnID == "" {
 		turnID = rec.TurnID
@@ -586,6 +777,7 @@ func BuildTurnPayloadObject(rec *TurnRecord, opts TurnPayloadOptions) map[string
 	gateway := rec.Gateway
 	tool := rec.Tool
 	sandbox := rec.Sandbox
+	approvalPolicy := rec.ApprovalPolicy
 	ownerPID := rec.OwnerPID
 	appServerPID := rec.AppServerPID
 	createdAt := rec.CreatedAt
@@ -633,6 +825,13 @@ func BuildTurnPayloadObject(rec *TurnRecord, opts TurnPayloadOptions) map[string
 	failedCmdsCopy := append([]CommandEntry(nil), rec.FailedCommands...)
 	fileChangesCopy := append([]FileChangeEntry(nil), rec.FileChanges...)
 	errorsCopy := append([]string(nil), rec.Errors...)
+	pendingReqsCopy := make([]*PendingServerRequest, 0, len(rec.PendingRequests))
+	for _, pr := range rec.PendingRequests {
+		if pr != nil {
+			cp := *pr
+			pendingReqsCopy = append(pendingReqsCopy, &cp)
+		}
+	}
 	var gitSummaryCopy *GitSummary
 	if rec.GitSummary != nil {
 		gs := *rec.GitSummary
@@ -650,8 +849,8 @@ func BuildTurnPayloadObject(rec *TurnRecord, opts TurnPayloadOptions) map[string
 
 	hasSinceCursor := opts.SinceCursor != nil && *opts.SinceCursor >= 0
 
-	// Ultra-compact inProgress poll payload (when !verbose and not initial background start).
-	if opts.IsPoll && isInProgress && !opts.Verbose && !opts.IsBackgroundStart {
+	// Ultra-compact inProgress poll payload (when !verbose, not waitingForInput, and not initial background start).
+	if opts.IsPoll && isInProgress && len(pendingReqsCopy) == 0 && !opts.Verbose && !opts.IsBackgroundStart {
 		payload := map[string]any{
 			"ok":                 true,
 			"status":             "inProgress",
@@ -666,6 +865,9 @@ func BuildTurnPayloadObject(rec *TurnRecord, opts TurnPayloadOptions) map[string
 			"commands_failed":    failedCmdCount,
 			"file_changes_count": fileChangesCount,
 			"events_cursor":      totalEventCount,
+		}
+		if parentSessionID != "" {
+			payload["parent_session_id"] = parentSessionID
 		}
 		if activeCmd != "" {
 			payload["active_cmd"] = config.TruncateInline(config.RedactText(activeCmd, secrets), 100)
@@ -694,6 +896,8 @@ func BuildTurnPayloadObject(rec *TurnRecord, opts TurnPayloadOptions) map[string
 	ok := false
 	if opts.IsBackgroundStart || opts.DetachedOnTimeout {
 		ok = true
+	} else if isWaitingForInput && !opts.TimedOut {
+		ok = true
 	} else {
 		ok = !opts.TimedOut && status == "completed" && len(errorsCopy) == 0
 	}
@@ -716,11 +920,17 @@ func BuildTurnPayloadObject(rec *TurnRecord, opts TurnPayloadOptions) map[string
 		"cwd":         cwd,
 		"duration_ms": elapsedMs,
 	}
+	if parentSessionID != "" {
+		payload["parent_session_id"] = parentSessionID
+	}
 	if appServerPID > 0 {
 		payload["app_server_pid"] = appServerPID
 	}
 	if sandbox != "" {
 		payload["sandbox"] = sandbox
+	}
+	if approvalPolicy != "" {
+		payload["approval_policy"] = approvalPolicy
 	}
 	if taskID != "" {
 		payload["task_id"] = taskID
@@ -731,7 +941,7 @@ func BuildTurnPayloadObject(rec *TurnRecord, opts TurnPayloadOptions) map[string
 	if reasoningEffort != "" {
 		payload["reasoning_effort"] = reasoningEffort
 	}
-	if isInProgress {
+	if isActive {
 		payload["phase"] = phase
 		payload["idle_sec"] = idleSec
 		payload["answer_chars"] = answerChars
@@ -745,6 +955,12 @@ func BuildTurnPayloadObject(rec *TurnRecord, opts TurnPayloadOptions) map[string
 	if opts.DetachedOnTimeout {
 		payload["detached_on_timeout"] = true
 		payload["hint"] = `Turn exceeded synchronous wait and continues running in background; call codex_control(action="poll", session_id=...) to continue waiting.`
+	}
+	if len(pendingReqsCopy) > 0 {
+		payload["pending_requests"] = redactPendingRequests(pendingReqsCopy, secrets)
+		if !opts.DetachedOnTimeout {
+			payload["hint"] = `Codex is paused waiting for approval/input. Answer each request via codex_control(action="respond", session_id, request_id, decision/answers), then poll again.`
+		}
 	}
 	if opts.PollCancelled {
 		payload["poll_cancelled"] = true
@@ -804,7 +1020,7 @@ func BuildTurnPayloadObject(rec *TurnRecord, opts TurnPayloadOptions) map[string
 		}
 	}
 
-	if isInProgress && !opts.Verbose {
+	if isActive && !opts.Verbose {
 		payload["commands_count"] = commandsCount
 		payload["commands_total"] = totalCmdCount
 		payload["commands_failed"] = failedCmdCount
@@ -818,7 +1034,7 @@ func BuildTurnPayloadObject(rec *TurnRecord, opts TurnPayloadOptions) map[string
 		} else if hasRecentEvents {
 			payload["recent_events"] = RecentEventSummary(rec, 5, nil, 0)
 		}
-	} else if !isInProgress && !opts.Verbose {
+	} else if !isActive && !opts.Verbose {
 		if len(fileChangesCopy) > 0 {
 			payload["file_changes"] = redactFileChanges()
 		}
@@ -842,7 +1058,7 @@ func BuildTurnPayloadObject(rec *TurnRecord, opts TurnPayloadOptions) map[string
 		if gitSummaryCopy != nil {
 			payload["git_summary"] = redactGitSummary()
 		}
-		if isInProgress {
+		if isActive {
 			payload["events_cursor"] = totalEventCount
 			if hasSinceCursor {
 				payload["recent_events"] = RecentEventSummary(rec, 10, opts.SinceCursor, 0)
@@ -915,7 +1131,12 @@ func FinalizeTurnArtifacts(rec *TurnRecord) {
 		return mgr == nil || mgr.GetLatestTurn(threadID) == rec
 	}
 	if shouldWriteLatest() {
-		doneCh := persistence.WriteDiskLatest(threadID, diskPayload)
+		doneCh := persistence.WriteDiskLatestLazy(threadID, func() any {
+			if !shouldWriteLatest() {
+				return nil
+			}
+			return diskPayload
+		})
 		go func() {
 			<-doneCh
 			rec.mu.Lock()
@@ -937,7 +1158,12 @@ func FinalizeTurnArtifacts(rec *TurnRecord) {
 			rec.DiskLatestFlushed = false
 			rec.mu.Unlock()
 			if shouldWriteLatest() {
-				ch := persistence.WriteDiskLatest(threadID, BuildTurnPayloadObject(rec, TurnPayloadOptions{Verbose: true}))
+				ch := persistence.WriteDiskLatestLazy(threadID, func() any {
+					if !shouldWriteLatest() {
+						return nil
+					}
+					return BuildTurnPayloadObject(rec, TurnPayloadOptions{Verbose: true})
+				})
 				<-ch
 			}
 			rec.mu.Lock()
@@ -959,25 +1185,27 @@ func mustNewLRU[K comparable, V any](size int) *lru.Cache[K, V] {
 
 // Manager coordinates warm app-server clients and bounded LRU turn registries.
 type Manager struct {
-	mu              sync.Mutex
-	closed          bool
-	clients         map[string]*Client
-	loadedThreads   map[string]*lru.Cache[string, struct{}]
-	activeTurns     map[string]*TurnRecord
-	completedTurns  *lru.Cache[string, *TurnRecord]
-	gatewayByThread *lru.Cache[string, string]
-	onTurnDone      func()
+	mu                     sync.Mutex
+	closed                 bool
+	clients                map[string]*Client
+	loadedThreads          map[string]*lru.Cache[string, struct{}]
+	activeTurns            map[string]*TurnRecord
+	completedTurns         *lru.Cache[string, *TurnRecord]
+	gatewayByThread        *lru.Cache[string, string]
+	approvalPolicyByThread *lru.Cache[string, string]
+	onTurnDone             func()
 }
 
 // NewManager creates an isolated app-server manager.
 func NewManager(onTurnDone func()) *Manager {
 	return &Manager{
-		clients:         make(map[string]*Client),
-		loadedThreads:   make(map[string]*lru.Cache[string, struct{}]),
-		activeTurns:     make(map[string]*TurnRecord),
-		completedTurns:  mustNewLRU[string, *TurnRecord](config.MaxTrackedTurns),
-		gatewayByThread: mustNewLRU[string, string](config.MaxTrackedTurns * 2),
-		onTurnDone:      onTurnDone,
+		clients:                make(map[string]*Client),
+		loadedThreads:          make(map[string]*lru.Cache[string, struct{}]),
+		activeTurns:            make(map[string]*TurnRecord),
+		completedTurns:         mustNewLRU[string, *TurnRecord](config.MaxTrackedTurns),
+		gatewayByThread:        mustNewLRU[string, string](config.MaxTrackedTurns * 2),
+		approvalPolicyByThread: mustNewLRU[string, string](config.MaxTrackedTurns * 2),
+		onTurnDone:             onTurnDone,
 	}
 }
 
@@ -1076,16 +1304,40 @@ func (m *Manager) GetGatewayForThread(threadID string) string {
 	return gw
 }
 
-// RecordLatestTurn stores rec as the latest turn for its thread (never evicting inProgress turns).
+// GetApprovalPolicyForThread returns the remembered approval policy for threadID.
+func (m *Manager) GetApprovalPolicyForThread(threadID string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ap, _ := m.approvalPolicyByThread.Get(threadID)
+	return ap
+}
+
+// RecordThreadMeta remembers gateway and approvalPolicy metadata for threadID.
+func (m *Manager) RecordThreadMeta(threadID, gateway, approvalPolicy string) {
+	if threadID == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if gateway != "" {
+		m.gatewayByThread.Add(threadID, gateway)
+	}
+	if approvalPolicy != "" {
+		m.approvalPolicyByThread.Add(threadID, approvalPolicy)
+	}
+}
+
+// RecordLatestTurn stores rec as the latest turn for its thread (never evicting active turns).
 func (m *Manager) RecordLatestTurn(rec *TurnRecord, gateway string) {
 	rec.mu.Lock()
 	rec.mgr = m
 	status := rec.Status
+	approvalPolicy := rec.ApprovalPolicy
 	rec.mu.Unlock()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if status == "inProgress" {
+	if IsActiveStatus(status) {
 		m.activeTurns[rec.ThreadID] = rec
 		m.completedTurns.Remove(rec.ThreadID)
 	} else {
@@ -1097,9 +1349,12 @@ func (m *Manager) RecordLatestTurn(rec *TurnRecord, gateway string) {
 	if gateway != "" {
 		m.gatewayByThread.Add(rec.ThreadID, gateway)
 	}
+	if approvalPolicy != "" {
+		m.approvalPolicyByThread.Add(rec.ThreadID, approvalPolicy)
+	}
 }
 
-// CountActiveTurns returns (total, execAndResume, review) counts of inProgress turns.
+// CountActiveTurns returns (total, execAndResume, review) counts of active turns.
 func (m *Manager) CountActiveTurns() (total, execCount, reviewCount int) {
 	m.mu.Lock()
 	recs := make([]*TurnRecord, 0, len(m.activeTurns))
@@ -1110,10 +1365,10 @@ func (m *Manager) CountActiveTurns() (total, execCount, reviewCount int) {
 
 	for _, rec := range recs {
 		rec.mu.Lock()
-		inProg := rec.Status == "inProgress"
+		active := IsActiveStatus(rec.Status)
 		tool := rec.Tool
 		rec.mu.Unlock()
-		if inProg {
+		if active {
 			total++
 			if tool == "review" {
 				reviewCount++
@@ -1125,7 +1380,7 @@ func (m *Manager) CountActiveTurns() (total, execCount, reviewCount int) {
 	return total, execCount, reviewCount
 }
 
-// ActiveTurns returns all currently inProgress TurnRecords.
+// ActiveTurns returns all currently active (inProgress or waitingForInput) TurnRecords.
 func (m *Manager) ActiveTurns() []*TurnRecord {
 	m.mu.Lock()
 	recs := make([]*TurnRecord, 0, len(m.activeTurns))
@@ -1136,7 +1391,7 @@ func (m *Manager) ActiveTurns() []*TurnRecord {
 
 	var active []*TurnRecord
 	for _, rec := range recs {
-		if rec.GetStatus() == "inProgress" {
+		if rec.IsActive() {
 			active = append(active, rec)
 		}
 	}
@@ -1195,11 +1450,19 @@ func (m *Manager) FinalizeActiveTurnsSync(reason string) {
 			recs = append(recs, rec)
 		}
 	}
+	clients := make([]*Client, 0, len(m.clients))
+	for _, cl := range m.clients {
+		clients = append(clients, cl)
+	}
 	m.mu.Unlock()
+
+	for _, cl := range clients {
+		cl.clearAllPendingServerReqs()
+	}
 
 	for _, rec := range recs {
 		rec.mu.Lock()
-		if rec.Status == "inProgress" && !rec.Finalized {
+		if IsActiveStatus(rec.Status) && !rec.Finalized {
 			if rec.PendingCompletion != nil {
 				rec.Status = rec.PendingCompletion.status
 				t := rec.PendingCompletion.completedAt
@@ -1217,6 +1480,7 @@ func (m *Manager) FinalizeActiveTurnsSync(reason string) {
 			rec.Finalizing = false
 			rec.Finalized = true
 			rec.PendingCompletion = nil
+			rec.PendingRequests = nil
 			rec.LastUpdatedAt = nowISO
 			rec.releaseCompletedBuffersLocked()
 			onTaskUpdated := rec.OnTaskUpdated
@@ -1292,6 +1556,23 @@ type earlyNotifBucket struct {
 	events    []earlyNotifEvent
 }
 
+type pendingServerReqEntry struct {
+	RequestID string
+	RawID     json.RawMessage
+	Method    string
+	Kind      string
+	ThreadID  string
+	TurnID    string
+	Rec       *TurnRecord
+}
+
+type earlyServerReq struct {
+	rawID  json.RawMessage
+	method string
+	params map[string]any
+	timer  *time.Timer
+}
+
 type closeCleanup struct {
 	oldCmd      *exec.Cmd
 	oldStdin    io.WriteCloser
@@ -1323,6 +1604,9 @@ type Client struct {
 	startingCh              chan struct{}
 	nextID                  int64
 	pending                 map[int64]*rpcWaiter
+	nextServerReqID         int64
+	pendingServerReqs       map[string]*pendingServerReqEntry
+	earlyServerReqsByThread map[string][]*earlyServerReq
 	turnsByKey              *lru.Cache[string, *TurnRecord]
 	activeTurnByThread      map[string]*TurnRecord
 	earlyNotificationsByKey *lru.Cache[string, *earlyNotifBucket]
@@ -1342,6 +1626,8 @@ func NewClient(mgr *Manager, gateway string, disableNestedMCP bool) *Client {
 		InitTimeout:             defaultInitTimeout,
 		nextID:                  1,
 		pending:                 make(map[int64]*rpcWaiter),
+		pendingServerReqs:       make(map[string]*pendingServerReqEntry),
+		earlyServerReqsByThread: make(map[string][]*earlyServerReq),
 		turnsByKey:              mustNewLRU[string, *TurnRecord](config.MaxTrackedTurns * 2),
 		activeTurnByThread:      make(map[string]*TurnRecord),
 		earlyNotificationsByKey: mustNewLRU[string, *earlyNotifBucket](maxEarlyNotifKeys),
@@ -1787,6 +2073,8 @@ func (c *Client) handleExit(exitingCmd *exec.Cmd, waitErr error, exitingTmpDir s
 
 	pending := c.pending
 	c.pending = make(map[int64]*rpcWaiter)
+	clear(c.pendingServerReqs)
+	c.stopAndClearEarlyServerReqsLocked()
 
 	activeTurns := make([]*TurnRecord, 0, len(c.activeTurnByThread))
 	for _, rec := range c.activeTurnByThread {
@@ -1821,7 +2109,7 @@ func (c *Client) handleExit(exitingCmd *exec.Cmd, waitErr error, exitingTmpDir s
 	now := time.Now()
 	for _, rec := range activeTurns {
 		rec.mu.Lock()
-		if rec.Status == "inProgress" && !rec.Finalized {
+		if IsActiveStatus(rec.Status) && !rec.Finalized {
 			if rec.PendingCompletion != nil {
 				rec.Status = rec.PendingCompletion.status
 				t := rec.PendingCompletion.completedAt
@@ -1839,6 +2127,7 @@ func (c *Client) handleExit(exitingCmd *exec.Cmd, waitErr error, exitingTmpDir s
 			rec.Finalizing = false
 			rec.Finalized = true
 			rec.PendingCompletion = nil
+			rec.PendingRequests = nil
 			rec.mu.Unlock()
 			FinalizeTurnArtifacts(rec)
 			c.mgr.MarkTurnCompleted(rec)
@@ -1947,7 +2236,7 @@ func (c *Client) Request(ctx context.Context, method string, params any, timeout
 }
 
 type incomingRPC struct {
-	ID     *int64          `json:"id"`
+	ID     json.RawMessage `json:"id"`
 	Method string          `json:"method"`
 	Params json.RawMessage `json:"params"`
 	Result json.RawMessage `json:"result"`
@@ -1955,6 +2244,517 @@ type incomingRPC struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 	} `json:"error"`
+}
+
+func (c *Client) sendMethodNotFound(rawID json.RawMessage, method string) {
+	_ = c.sendRaw(map[string]any{
+		"id": rawID,
+		"error": map[string]any{
+			"code":    -32601,
+			"message": fmt.Sprintf("MCP bridge does not handle server request: %s", method),
+		},
+	})
+}
+
+func classifyServerRequest(method string) (kind string, supported bool) {
+	switch method {
+	case "item/commandExecution/requestApproval", "execCommandApproval":
+		return "approve_command", true
+	case "item/fileChange/requestApproval", "applyPatchApproval":
+		return "approve_file_change", true
+	case "item/tool/requestUserInput":
+		return "user_input", true
+	default:
+		return "", false
+	}
+}
+
+func extractCommandString(params map[string]any) string {
+	if params == nil {
+		return ""
+	}
+	switch v := params["command"].(type) {
+	case string:
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	case []any:
+		parts := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok && s != "" {
+				parts = append(parts, s)
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, " ")
+		}
+	}
+	if s := strings.TrimSpace(getString(params, "cmd")); s != "" {
+		return s
+	}
+	return ""
+}
+
+func (c *Client) clearPendingServerReqsForTurnLocked(rec *TurnRecord) {
+	if rec == nil {
+		return
+	}
+	for id, entry := range c.pendingServerReqs {
+		if entry.Rec == rec || entry.ThreadID == rec.ThreadID {
+			delete(c.pendingServerReqs, id)
+		}
+	}
+}
+
+// MarkInterruptRequested drops pending approval/user-input requests for rec
+// and transitions waitingForInput back to inProgress so subsequent polls wait
+// for turn/completed instead of waking immediately on stale pending requests.
+func (c *Client) MarkInterruptRequested(rec *TurnRecord) {
+	if rec == nil {
+		return
+	}
+	c.mu.Lock()
+	c.clearPendingServerReqsForTurnLocked(rec)
+	c.mu.Unlock()
+
+	rec.mu.Lock()
+	if rec.Status == "waitingForInput" && !rec.Finalized {
+		rec.Status = "inProgress"
+		rec.Phase = "interrupting"
+		rec.PendingRequests = nil
+	}
+	rec.mu.Unlock()
+}
+
+func (c *Client) stopAndClearEarlyServerReqsLocked() {
+	for tid, list := range c.earlyServerReqsByThread {
+		for _, er := range list {
+			if er.timer != nil {
+				er.timer.Stop()
+			}
+		}
+		delete(c.earlyServerReqsByThread, tid)
+	}
+}
+
+func (c *Client) clearAllPendingServerReqs() {
+	c.mu.Lock()
+	clear(c.pendingServerReqs)
+	c.stopAndClearEarlyServerReqsLocked()
+	c.mu.Unlock()
+}
+
+func (c *Client) handleServerRequest(rawID json.RawMessage, method string, params map[string]any) {
+	kind, supported := classifyServerRequest(method)
+	if !supported {
+		c.sendMethodNotFound(rawID, method)
+		return
+	}
+
+	threadID := getString(params, "threadId")
+	if threadID == "" {
+		threadID = getString(params, "conversationId")
+	}
+	turnID := getString(params, "turnId")
+	if turnID == "" {
+		if turnObj := getMap(params, "turn"); turnObj != nil {
+			turnID = getString(turnObj, "id")
+		}
+	}
+
+	rec := c.resolveTurnForNotification(threadID, turnID)
+	if rec != nil && !rec.IsActive() {
+		rec = nil
+	}
+	if rec == nil {
+		// If turn/start is in-flight for this client and we know threadID, briefly buffer
+		// the request so RegisterTurn can claim it; otherwise immediately reject with -32601.
+		if threadID != "" {
+			c.mu.Lock()
+			hasInflightRPC := len(c.pending) > 0
+			if hasInflightRPC {
+				epoch := c.startEpoch
+				er := &earlyServerReq{
+					rawID:  rawID,
+					method: method,
+					params: params,
+				}
+				er.timer = time.AfterFunc(2*time.Second, func() {
+					c.mu.Lock()
+					if c.startEpoch != epoch {
+						c.mu.Unlock()
+						return
+					}
+					list := c.earlyServerReqsByThread[threadID]
+					found := false
+					kept := list[:0]
+					for _, item := range list {
+						if item == er {
+							found = true
+							continue
+						}
+						kept = append(kept, item)
+					}
+					if len(kept) == 0 {
+						delete(c.earlyServerReqsByThread, threadID)
+					} else {
+						c.earlyServerReqsByThread[threadID] = kept
+					}
+					c.mu.Unlock()
+					if found {
+						c.sendMethodNotFound(rawID, method)
+					}
+				})
+				c.earlyServerReqsByThread[threadID] = append(c.earlyServerReqsByThread[threadID], er)
+				c.mu.Unlock()
+				return
+			}
+			c.mu.Unlock()
+		}
+		c.sendMethodNotFound(rawID, method)
+		return
+	}
+
+	c.attachServerRequestToTurn(rec, rawID, method, kind, threadID, turnID, params)
+}
+
+func normalizeRPCID(raw any) string {
+	switch v := raw.(type) {
+	case nil:
+		return ""
+	case json.RawMessage:
+		trimmed := bytes.TrimSpace(v)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return ""
+		}
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			return "s:" + s
+		}
+		var n int64
+		if json.Unmarshal(trimmed, &n) == nil {
+			return fmt.Sprintf("n:%d", n)
+		}
+		var f float64
+		if json.Unmarshal(trimmed, &f) == nil {
+			if f == math.Trunc(f) {
+				return fmt.Sprintf("n:%d", int64(f))
+			}
+			return fmt.Sprintf("f:%g", f)
+		}
+		return "r:" + string(trimmed)
+	case string:
+		if v == "" {
+			return ""
+		}
+		return "s:" + v
+	case float64:
+		if v == math.Trunc(v) {
+			return fmt.Sprintf("n:%d", int64(v))
+		}
+		return fmt.Sprintf("f:%g", v)
+	case int:
+		return fmt.Sprintf("n:%d", v)
+	case int64:
+		return fmt.Sprintf("n:%d", v)
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return fmt.Sprintf("n:%d", n)
+		}
+		return "r:" + string(v)
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return ""
+		}
+		return normalizeRPCID(json.RawMessage(b))
+	}
+}
+
+func (c *Client) attachServerRequestToTurn(rec *TurnRecord, rawID json.RawMessage, method, kind, threadID, turnID string, params map[string]any) {
+	secrets := config.CollectSecretsToRedact()
+	now := time.Now()
+	nowISO := now.UTC().Format(time.RFC3339Nano)
+
+	itemID := getString(params, "itemId")
+	if itemID == "" {
+		itemID = getString(params, "item_id")
+	}
+	if itemID == "" {
+		itemID = getString(params, "callId")
+	}
+	grantRoot := getString(params, "grantRoot")
+	if grantRoot == "" {
+		grantRoot = getString(params, "grant_root")
+	}
+	var questions any
+	if q, ok := params["questions"]; ok && q != nil {
+		questions = redactAny(q, secrets)
+	}
+
+	// Lock order: c.mu -> rec.mu (never reverse).
+	c.mu.Lock()
+	rec.mu.Lock()
+	if rec.Finalizing || rec.Finalized || !IsActiveStatus(rec.Status) {
+		rec.mu.Unlock()
+		c.mu.Unlock()
+		c.sendMethodNotFound(rawID, method)
+		return
+	}
+	c.nextServerReqID++
+	reqID := fmt.Sprintf("req-%d", c.nextServerReqID)
+	effTurnID := turnID
+	if effTurnID == "" {
+		if rec.ActiveTurnID != "" {
+			effTurnID = rec.ActiveTurnID
+		} else {
+			effTurnID = rec.TurnID
+		}
+	}
+	pendingReq := &PendingServerRequest{
+		RequestID: reqID,
+		Kind:      kind,
+		Method:    method,
+		ItemID:    itemID,
+		Command:   config.RedactText(extractCommandString(params), secrets),
+		CWD:       config.RedactText(getString(params, "cwd"), secrets),
+		Reason:    config.RedactText(getString(params, "reason"), secrets),
+		GrantRoot: config.RedactText(grantRoot, secrets),
+		Questions: questions,
+		CreatedAt: nowISO,
+	}
+	c.pendingServerReqs[reqID] = &pendingServerReqEntry{
+		RequestID: reqID,
+		RawID:     rawID,
+		Method:    method,
+		Kind:      kind,
+		ThreadID:  rec.ThreadID,
+		TurnID:    effTurnID,
+		Rec:       rec,
+	}
+	c.touchActivityLocked()
+
+	rec.Status = "waitingForInput"
+	rec.Phase = "waiting_for_input"
+	rec.LastActivityAt = now
+	rec.LastUpdatedAt = nowISO
+	rec.PendingRequests = append(rec.PendingRequests, pendingReq)
+	rec.mu.Unlock()
+	c.mu.Unlock()
+
+	rec.pushActiveRecentEvent("waiting for input: " + kind)
+	rec.SignalWake()
+	rec.persistNonTerminalSnapshot()
+}
+
+// NormalizeUserInputAnswers normalizes user-input answer maps from any of:
+//   - { qid: "str" }
+//   - { qid: ["a", "b"] }
+//   - { qid: { answers: ["a"] } }
+//
+// into the native codex app-server format { qid: { answers: [...] } }.
+func NormalizeUserInputAnswers(raw any) (map[string]map[string][]string, error) {
+	rawMap, ok := raw.(map[string]any)
+	if !ok || rawMap == nil {
+		return nil, errors.New("`answers` must be a JSON object mapping question IDs to answers")
+	}
+	out := make(map[string]map[string][]string, len(rawMap))
+	for qid, val := range rawMap {
+		if strings.TrimSpace(qid) == "" {
+			return nil, errors.New("`answers` contains an empty question ID")
+		}
+		var list []string
+		switch v := val.(type) {
+		case string:
+			list = []string{v}
+		case []string:
+			list = append([]string(nil), v...)
+		case []any:
+			list = make([]string, 0, len(v))
+			for _, item := range v {
+				s, ok := item.(string)
+				if !ok {
+					return nil, fmt.Errorf("`answers[%q]` array elements must be strings", qid)
+				}
+				list = append(list, s)
+			}
+		case map[string]any:
+			inner, exists := v["answers"]
+			if !exists {
+				return nil, fmt.Errorf("`answers[%q]` object must contain an `answers` field", qid)
+			}
+			switch iv := inner.(type) {
+			case string:
+				list = []string{iv}
+			case []string:
+				list = append([]string(nil), iv...)
+			case []any:
+				list = make([]string, 0, len(iv))
+				for _, item := range iv {
+					s, ok := item.(string)
+					if !ok {
+						return nil, fmt.Errorf("`answers[%q].answers` elements must be strings", qid)
+					}
+					list = append(list, s)
+				}
+			default:
+				return nil, fmt.Errorf("`answers[%q].answers` must be a string or string array", qid)
+			}
+		default:
+			return nil, fmt.Errorf("`answers[%q]` must be a string, string array, or {answers: [...]} object", qid)
+		}
+		out[qid] = map[string][]string{"answers": list}
+	}
+	return out, nil
+}
+
+// RespondToServerRequest answers a pending server-initiated approval or user-input request
+// on sessionID, sending the raw JSON-RPC response back to codex app-server and resuming the turn.
+func (c *Client) RespondToServerRequest(sessionID, requestID, decision string, rawAnswers any) (resolvedReqID string, remaining int, err error) {
+	sessionID = strings.TrimSpace(sessionID)
+	requestID = strings.TrimSpace(requestID)
+	decision = strings.TrimSpace(decision)
+
+	c.mu.Lock()
+	var entry *pendingServerReqEntry
+	if requestID == "" {
+		var matches []*pendingServerReqEntry
+		for _, e := range c.pendingServerReqs {
+			if e.ThreadID == sessionID {
+				matches = append(matches, e)
+			}
+		}
+		if len(matches) == 0 {
+			c.mu.Unlock()
+			return "", 0, fmt.Errorf("no pending approval or input request for session %s", sessionID)
+		}
+		if len(matches) > 1 {
+			ids := make([]string, 0, len(matches))
+			for _, m := range matches {
+				ids = append(ids, m.RequestID)
+			}
+			sort.Strings(ids)
+			c.mu.Unlock()
+			return "", 0, fmt.Errorf("multiple pending requests for session %s (%s); specify `request_id`", sessionID, strings.Join(ids, ", "))
+		}
+		entry = matches[0]
+		requestID = entry.RequestID
+	} else {
+		entry = c.pendingServerReqs[requestID]
+		if entry == nil {
+			c.mu.Unlock()
+			return "", 0, fmt.Errorf("no pending request found for request_id %q", requestID)
+		}
+		if entry.ThreadID != sessionID {
+			c.mu.Unlock()
+			return "", 0, fmt.Errorf("request_id %q does not belong to session %s", requestID, sessionID)
+		}
+	}
+
+	if entry.Rec != nil {
+		entry.Rec.mu.Lock()
+		closing := entry.Rec.Finalized || entry.Rec.Finalizing || !IsActiveStatus(entry.Rec.Status)
+		entry.Rec.mu.Unlock()
+		if closing {
+			delete(c.pendingServerReqs, requestID)
+			c.mu.Unlock()
+			return "", 0, fmt.Errorf("turn for session %s is already finalizing or completed", sessionID)
+		}
+	}
+
+	var resultPayload map[string]any
+	switch entry.Kind {
+	case "approve_command", "approve_file_change":
+		isLegacyReviewDecision := entry.Method == "execCommandApproval" || entry.Method == "applyPatchApproval"
+		switch decision {
+		case "accept":
+			if isLegacyReviewDecision {
+				resultPayload = map[string]any{"decision": "approved"}
+			} else {
+				resultPayload = map[string]any{"decision": "accept"}
+			}
+		case "acceptForSession":
+			if isLegacyReviewDecision {
+				resultPayload = map[string]any{"decision": "approved_for_session"}
+			} else {
+				resultPayload = map[string]any{"decision": "acceptForSession"}
+			}
+		case "decline":
+			if isLegacyReviewDecision {
+				resultPayload = map[string]any{"decision": map[string]any{"denied": map[string]any{"rejection": "declined"}}}
+			} else {
+				resultPayload = map[string]any{"decision": "decline"}
+			}
+		case "cancel":
+			if isLegacyReviewDecision {
+				resultPayload = map[string]any{"decision": "abort"}
+			} else {
+				resultPayload = map[string]any{"decision": "cancel"}
+			}
+		default:
+			c.mu.Unlock()
+			return "", 0, fmt.Errorf("`decision` is required for %s (expected one of: accept, acceptForSession, decline, cancel)", entry.Kind)
+		}
+	case "user_input":
+		normalized, nerr := NormalizeUserInputAnswers(rawAnswers)
+		if nerr != nil {
+			c.mu.Unlock()
+			return "", 0, nerr
+		}
+		resultPayload = map[string]any{"answers": normalized}
+	default:
+		c.mu.Unlock()
+		return "", 0, fmt.Errorf("unsupported pending request kind %q", entry.Kind)
+	}
+
+	epoch := c.startEpoch
+	delete(c.pendingServerReqs, requestID)
+	c.touchActivityLocked()
+	c.mu.Unlock()
+
+	if err := c.sendRaw(map[string]any{
+		"id":     entry.RawID,
+		"result": resultPayload,
+	}); err != nil {
+		// Re-insert if child is still alive so caller can retry.
+		c.mu.Lock()
+		if c.startEpoch == epoch && c.isAliveLocked() {
+			c.pendingServerReqs[requestID] = entry
+		}
+		c.mu.Unlock()
+		return "", 0, err
+	}
+
+	rec := entry.Rec
+	if rec != nil {
+		now := time.Now()
+		rec.mu.Lock()
+		if rec.Finalized || rec.Finalizing {
+			rec.mu.Unlock()
+			return requestID, 0, nil
+		}
+		kept := rec.PendingRequests[:0]
+		for _, pr := range rec.PendingRequests {
+			if pr != nil && pr.RequestID == requestID {
+				continue
+			}
+			kept = append(kept, pr)
+		}
+		rec.PendingRequests = kept
+		remaining = len(rec.PendingRequests)
+		if remaining == 0 && rec.Status == "waitingForInput" {
+			rec.Status = "inProgress"
+			rec.Phase = "thinking"
+		}
+		rec.LastActivityAt = now
+		rec.LastUpdatedAt = now.UTC().Format(time.RFC3339Nano)
+		rec.mu.Unlock()
+
+		rec.pushActiveRecentEvent(fmt.Sprintf("responded to %s (%s)", entry.Kind, requestID))
+		rec.persistNonTerminalSnapshot()
+	}
+
+	return requestID, remaining, nil
 }
 
 func (c *Client) handleLine(rawLine []byte) {
@@ -1967,12 +2767,19 @@ func (c *Client) handleLine(rawLine []byte) {
 		return
 	}
 
+	idTrim := bytes.TrimSpace(msg.ID)
+	hasID := len(idTrim) > 0 && !bytes.Equal(idTrim, []byte("null"))
+
 	// Response to our RPC request
-	if msg.ID != nil && msg.Method == "" {
+	if hasID && msg.Method == "" {
+		var reqID int64
+		if err := json.Unmarshal(idTrim, &reqID); err != nil {
+			return
+		}
 		c.mu.Lock()
-		waiter, ok := c.pending[*msg.ID]
+		waiter, ok := c.pending[reqID]
 		if ok {
-			delete(c.pending, *msg.ID)
+			delete(c.pending, reqID)
 		}
 		c.mu.Unlock()
 		if !ok {
@@ -1996,15 +2803,17 @@ func (c *Client) handleLine(rawLine []byte) {
 		return
 	}
 
-	// Server-initiated request (non-interactive bridge rejects)
-	if msg.ID != nil && msg.Method != "" {
-		_ = c.sendRaw(map[string]any{
-			"id": *msg.ID,
-			"error": map[string]any{
-				"code":    -32601,
-				"message": fmt.Sprintf("Non-interactive MCP bridge does not handle server request: %s", msg.Method),
-			},
-		})
+	// Server-initiated request (interactive bridge for approvals/user-input; -32601 for unsupported)
+	if hasID && msg.Method != "" {
+		rawID := append(json.RawMessage(nil), idTrim...)
+		var params map[string]any
+		if len(msg.Params) > 0 {
+			_ = json.Unmarshal(msg.Params, &params)
+		}
+		if params == nil {
+			params = map[string]any{}
+		}
+		c.handleServerRequest(rawID, msg.Method, params)
 		return
 	}
 
@@ -2045,6 +2854,15 @@ func (c *Client) RegisterTurn(rec *TurnRecord) {
 			c.earlyNotificationsByKey.Remove(k)
 		}
 	}
+
+	// Drain any early server-initiated requests buffered for rec.ThreadID before turn/start returned.
+	earlyReqs := c.earlyServerReqsByThread[rec.ThreadID]
+	delete(c.earlyServerReqsByThread, rec.ThreadID)
+	for _, er := range earlyReqs {
+		if er.timer != nil {
+			er.timer.Stop()
+		}
+	}
 	c.mu.Unlock()
 
 	if len(buffered) > 1 {
@@ -2057,6 +2875,24 @@ func (c *Client) RegisterTurn(rec *TurnRecord) {
 
 	for _, ev := range buffered {
 		c.handleNotification(ev.method, ev.params)
+	}
+	for _, er := range earlyReqs {
+		kind, supported := classifyServerRequest(er.method)
+		if !supported {
+			c.sendMethodNotFound(er.rawID, er.method)
+			continue
+		}
+		threadID := getString(er.params, "threadId")
+		if threadID == "" {
+			threadID = getString(er.params, "conversationId")
+		}
+		turnID := getString(er.params, "turnId")
+		if turnID == "" {
+			if turnObj := getMap(er.params, "turn"); turnObj != nil {
+				turnID = getString(turnObj, "id")
+			}
+		}
+		c.attachServerRequestToTurn(rec, er.rawID, er.method, kind, threadID, turnID, er.params)
 	}
 }
 
@@ -2074,11 +2910,11 @@ func (c *Client) AliasTurnID(rec *TurnRecord, newTurnID string) {
 	c.mu.Unlock()
 }
 
-// ForceMarkInterrupted marks an in-progress turn interrupted if app-server did not emit turn/completed.
+// ForceMarkInterrupted marks an active turn interrupted if app-server did not emit turn/completed.
 func (c *Client) ForceMarkInterrupted(rec *TurnRecord) {
 	now := time.Now()
 	rec.mu.Lock()
-	if rec.Status != "inProgress" || rec.Finalized {
+	if !IsActiveStatus(rec.Status) || rec.Finalized {
 		rec.mu.Unlock()
 		return
 	}
@@ -2098,12 +2934,14 @@ func (c *Client) ForceMarkInterrupted(rec *TurnRecord) {
 	rec.Finalizing = false
 	rec.Finalized = true
 	rec.PendingCompletion = nil
+	rec.PendingRequests = nil
 	rec.mu.Unlock()
 
 	c.mu.Lock()
 	if c.activeTurnByThread[rec.ThreadID] == rec {
 		delete(c.activeTurnByThread, rec.ThreadID)
 	}
+	c.clearPendingServerReqsForTurnLocked(rec)
 	c.mu.Unlock()
 
 	FinalizeTurnArtifacts(rec)
@@ -2146,7 +2984,7 @@ func (c *Client) resolveTurnForNotification(threadID, turnID string) *TurnRecord
 		}
 		// Handle review/start inner turnId drift: if an active turn is running on threadID,
 		// associate the new turnId with it and update ActiveTurnID so steer/interrupt use it.
-		if active := c.activeTurnByThread[threadID]; active != nil && active.GetStatus() == "inProgress" {
+		if active := c.activeTurnByThread[threadID]; active != nil && active.IsActive() {
 			c.turnsByKey.Add(threadID+":"+turnID, active)
 			active.SetActiveTurnID(turnID)
 			return active
@@ -2204,13 +3042,112 @@ func getIntPtr(m map[string]any, keys ...string) *int {
 	return nil
 }
 
+func (c *Client) handleServerRequestResolved(threadID string, params map[string]any) {
+	rawReqID, ok := params["requestId"]
+	if !ok || rawReqID == nil {
+		rawReqID = params["request_id"]
+	}
+	targetKey := normalizeRPCID(rawReqID)
+	if targetKey == "" {
+		return
+	}
+
+	now := time.Now()
+	nowISO := now.UTC().Format(time.RFC3339Nano)
+
+	var targetRec *TurnRecord
+	var matchedReqID, matchedKind string
+	var updated bool
+
+	// Lock order: c.mu -> rec.mu (never reverse).
+	c.mu.Lock()
+	c.touchActivityLocked()
+
+	if threadID != "" {
+		if early := c.earlyServerReqsByThread[threadID]; len(early) > 0 {
+			kept := early[:0]
+			for _, er := range early {
+				if normalizeRPCID(er.rawID) == targetKey {
+					if er.timer != nil {
+						er.timer.Stop()
+					}
+					continue
+				}
+				kept = append(kept, er)
+			}
+			if len(kept) == 0 {
+				delete(c.earlyServerReqsByThread, threadID)
+			} else {
+				c.earlyServerReqsByThread[threadID] = kept
+			}
+		}
+	}
+
+	var matchedEntry *pendingServerReqEntry
+	for id, entry := range c.pendingServerReqs {
+		if threadID != "" && entry.ThreadID != threadID {
+			continue
+		}
+		if normalizeRPCID(entry.RawID) == targetKey {
+			matchedEntry = entry
+			delete(c.pendingServerReqs, id)
+			break
+		}
+	}
+
+	if matchedEntry != nil {
+		matchedReqID = matchedEntry.RequestID
+		matchedKind = matchedEntry.Kind
+		targetRec = matchedEntry.Rec
+		if targetRec == nil && matchedEntry.ThreadID != "" {
+			targetRec = c.activeTurnByThread[matchedEntry.ThreadID]
+		}
+		if targetRec != nil {
+			targetRec.mu.Lock()
+			if !targetRec.Finalized && !targetRec.Finalizing {
+				kept := targetRec.PendingRequests[:0]
+				for _, pr := range targetRec.PendingRequests {
+					if pr != nil && pr.RequestID == matchedReqID {
+						continue
+					}
+					kept = append(kept, pr)
+				}
+				targetRec.PendingRequests = kept
+				if len(targetRec.PendingRequests) == 0 && targetRec.Status == "waitingForInput" {
+					targetRec.Status = "inProgress"
+					targetRec.Phase = "thinking"
+				}
+				targetRec.LastActivityAt = now
+				targetRec.LastUpdatedAt = nowISO
+				updated = true
+			}
+			targetRec.mu.Unlock()
+		}
+	}
+	c.mu.Unlock()
+
+	if updated && targetRec != nil {
+		targetRec.pushActiveRecentEvent(fmt.Sprintf("server request resolved (%s: %s)", matchedKind, matchedReqID))
+		targetRec.SignalWake()
+		targetRec.persistNonTerminalSnapshot()
+	}
+}
+
 func (c *Client) handleNotification(method string, params map[string]any) {
 	threadID := getString(params, "threadId")
+	if threadID == "" {
+		threadID = getString(params, "conversationId")
+	}
 	turnID := getString(params, "turnId")
 	if turnID == "" {
 		if turnObj := getMap(params, "turn"); turnObj != nil {
 			turnID = getString(turnObj, "id")
 		}
+	}
+
+	if method == "serverRequest/resolved" {
+		c.handleServerRequestResolved(threadID, params)
+		return
 	}
 
 	rec := c.resolveTurnForNotification(threadID, turnID)
@@ -2414,7 +3351,7 @@ func (c *Client) handleNotification(method string, params map[string]any) {
 		}
 
 		rec.mu.Lock()
-		if rec.Finalizing || rec.Finalized || rec.Status != "inProgress" {
+		if rec.Finalizing || rec.Finalized || !IsActiveStatus(rec.Status) {
 			rec.mu.Unlock()
 			return
 		}
@@ -2447,6 +3384,11 @@ func (c *Client) handleNotification(method string, params map[string]any) {
 		cwd := rec.CWD
 		if needGitSummary {
 			rec.Finalizing = true
+			rec.PendingRequests = nil
+			if rec.Status == "waitingForInput" {
+				rec.Status = "inProgress"
+			}
+			rec.Phase = "finalizing"
 			rec.PendingCompletion = &pendingCompletion{
 				status:      completedStatus,
 				completedAt: completedAt,
@@ -2455,9 +3397,15 @@ func (c *Client) handleNotification(method string, params map[string]any) {
 		}
 		rec.mu.Unlock()
 
+		if needGitSummary {
+			c.mu.Lock()
+			c.clearPendingServerReqsForTurnLocked(rec)
+			c.mu.Unlock()
+		}
+
 		completeTurn := func() {
 			rec.mu.Lock()
-			if rec.Finalized || rec.Status != "inProgress" {
+			if rec.Finalized || !IsActiveStatus(rec.Status) {
 				rec.mu.Unlock()
 				return
 			}
@@ -2469,12 +3417,14 @@ func (c *Client) handleNotification(method string, params map[string]any) {
 			rec.Finalizing = false
 			rec.Finalized = true
 			rec.PendingCompletion = nil
+			rec.PendingRequests = nil
 			rec.mu.Unlock()
 
 			c.mu.Lock()
 			if c.activeTurnByThread[rec.ThreadID] == rec {
 				delete(c.activeTurnByThread, rec.ThreadID)
 			}
+			c.clearPendingServerReqsForTurnLocked(rec)
 			c.mu.Unlock()
 
 			FinalizeTurnArtifacts(rec)
@@ -2523,6 +3473,8 @@ func (c *Client) detachStateLocked() closeCleanup {
 	c.pid = 0
 	c.tmpDir = ""
 	c.pending = make(map[int64]*rpcWaiter)
+	clear(c.pendingServerReqs)
+	c.stopAndClearEarlyServerReqsLocked()
 	clear(c.activeTurnByThread)
 	c.turnsByKey.Purge()
 	c.earlyNotificationsByKey.Purge()
@@ -2543,7 +3495,7 @@ func (c *Client) finishClose(cleanup closeCleanup, reason string) {
 	now := time.Now()
 	for _, rec := range cleanup.activeTurns {
 		rec.mu.Lock()
-		if rec.Status == "inProgress" && !rec.Finalized {
+		if IsActiveStatus(rec.Status) && !rec.Finalized {
 			if rec.PendingCompletion != nil {
 				rec.Status = rec.PendingCompletion.status
 				t := rec.PendingCompletion.completedAt
@@ -2561,6 +3513,7 @@ func (c *Client) finishClose(cleanup closeCleanup, reason string) {
 			rec.Finalizing = false
 			rec.Finalized = true
 			rec.PendingCompletion = nil
+			rec.PendingRequests = nil
 			rec.mu.Unlock()
 			FinalizeTurnArtifacts(rec)
 			c.mgr.MarkTurnCompleted(rec)

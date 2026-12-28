@@ -24,7 +24,7 @@ import (
 
 const (
 	ServerName    = "codex-mcp"
-	ServerVersion = "3.1.1"
+	ServerVersion = "3.2.0"
 
 	DefaultTimeoutSec = 300
 	MaxTimeoutSec     = 1800

@@ -274,6 +274,29 @@ func WriteDiskLatest(sessionID string, payloadObj any) <-chan struct{} {
 	})
 }
 
+// WriteDiskLatestLazy queues a callback on sessionID's serialized persistence queue
+// that constructs the payload inside the worker. If build returns nil, the write is skipped.
+func WriteDiskLatestLazy(sessionID string, build func() any) <-chan struct{} {
+	_, latestPath, ok := StatePathsForSession(sessionID)
+	if !ok || build == nil {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	return enqueueSessionWrite(sessionID, func() {
+		payloadObj := build()
+		if payloadObj == nil {
+			return
+		}
+		raw, err := json.MarshalIndent(payloadObj, "", "  ")
+		if err != nil {
+			return
+		}
+		body := config.RedactText(string(raw))
+		atomicWriteLatest(latestPath, body)
+	})
+}
+
 // WriteDiskLatestSync synchronously writes an atomic redacted snapshot to sessionID.latest.json.
 func WriteDiskLatestSync(sessionID string, payloadObj any) {
 	_, latestPath, ok := StatePathsForSession(sessionID)
